@@ -5,6 +5,16 @@
 > `projetos/<projeto>/processo.md`, ou rodando
 > `python scripts/central_compras.py status projetos/<projeto>`.
 
+## Sessão 28/11/2026 (15h41): recote do Xiaomi S40 Pro
+
+- **Brasil, recote ao vivo (`fonte=web`):** a vitrine pública do [Mercado Livre via Gatry](https://meli.la/2xCjJ3p) exibiu **R$ 1.967,00 no Pix**. Na [Amazon `B0FD9CXF2W`](https://www.amazon.com.br/dp/B0FD9CXF2W), o coletor viu **R$ 2.041,55 + R$ 57,48 de frete = R$ 2.099,03 entregue**, vendido por **Inspiravendas**. A página da [Bonati](https://www.bonaticompany.com.br/aspiradores/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) exibiu **R$ 1.992,39 à vista com desconto** ou **R$ 2.097,25 em 12x sem juros**. O anúncio do KaBuM aparece **esgotado**. A oferta do Promobit por **R$ 1.749,72** está **encerrada** e foi descartada.
+- **Paraguai, recote ao vivo (`fonte=web`):** **US$ 212,00 / R$ 1.206,28** no Shopping China, com dólar do Compras Paraguai a R$ 5,69. A versão do Paraguai segue sem garantia oficial da Xiaomi no Brasil.
+- **Leitura:** o melhor preço brasileiro anunciado agora é **R$ 1.967,00 no Pix**, mas ainda falta conferir no carrinho o frete, o vendedor, a garantia e o total final. O preço do Paraguai continua bem menor, com o risco de garantia nacional.
+
+### Pendências
+
+- [ ] Conferir no carrinho do Mercado Livre ou da Amazon o frete, o vendedor, a garantia e o total final do S40 Pro antes de escolher; não promover a oferta de R$ 1.749,72 porque ela está encerrada.
+
 ## Sessão 27/11/2026 (noite): histórico de Black Friday e sazonalidade dos splits
 
 - **IPCA Brasil, subitem Ar-condicionado:** nos ciclos de novembro de 2023, 2024 e 2025, dezembro subiu 8,56%, 1,76% e 1,16% sobre novembro, respectivamente. Janeiro terminou 11,22%, 1,64% e 2,74% acima de novembro, pela composição das variações de dezembro e janeiro. Estendendo de nov/2012–jan/2013 a nov/2025–jan/2026, dezembro subiu em 13 de 14 ciclos e janeiro ficou acima de novembro em 12 de 14 (mediana +2,41%). Abril ficou abaixo de janeiro em 10 de 14 ciclos. Fontes no IBGE: [até 2019](https://sidra.ibge.gov.br/tabela/1419) e [desde 2020](https://sidra.ibge.gov.br/tabela/7060). A série é mensal e nacional, sem identificar o menor preço diário de cada modelo.
