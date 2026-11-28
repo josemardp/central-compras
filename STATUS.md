@@ -5,6 +5,20 @@
 > `projetos/<projeto>/processo.md`, ou rodando
 > `python scripts/central_compras.py status projetos/<projeto>`.
 
+## Sessão 28/11/2026 (noite, 20h33): novo recote do Xiaomi S40 Pro
+
+- **Brasil, recote ao vivo (`fonte=web`):** o [Mercado Livre via vitrine Gatry](https://meli.la/2xCjJ3p) subiu para **R$ 2.180,00 no Pix** (era R$ 1.967,00 às 15h41 e R$ 2.001,00 às 20h09), movimento de alta no fim do dia. Na [Amazon `B0FD9CXF2W`](https://www.amazon.com.br/dp/B0FD9CXF2W) o coletor viu **R$ 2.080,50 + R$ 202,48 de frete = R$ 2.282,98**, vendido por **MEGAZINE**. O [KaBuM](https://www.kabum.com.br/produto/1069144/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) continua **esgotado** (R$ 2.450,00, INJETEPARTS).
+- **Melhor preço brasileiro vivo agora:** [Bonati](https://www.bonaticompany.com.br/aspiradores/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) com **R$ 1.992,39 à vista** (schema Offer, disponibilidade em estoque) ou R$ 2.097,25 em 12x sem juros. Frete **R$ 9,90 fixo** no Sul, Sudeste, DF e Fortaleza, sem pedido mínimo (Araçatuba entra), então **R$ 2.002,29 entregue**. Cupom de primeira compra `BONATICOMPANY` anunciado, valor do desconto ainda não conferido.
+- **Promobit R$ 1.749,72:** conferido agora na página da oferta, ela responde **"Oferta encerrada"** e o schema marca `SoldOut`. Não promover.
+- **Paraguai (`fonte=web`):** **US$ 212,00 / R$ 1.206,28** no Shopping China, dólar do Compras Paraguai a R$ 5,69. Sem garantia oficial da Xiaomi no Brasil.
+- **Histórico do coletor (Brasil, melhor preço da rodada):** 27/11 08:00 R$ 1.795,00 (ML) · 27/11 14:00 R$ 1.971,74 (Amazon, frete R$ 24,24) · 27/11 20:00 R$ 2.117,98 (Amazon, frete R$ 37,48) · 28/11 08:00 R$ 2.200,00 (ML) · 28/11 14:00 R$ 2.099,03 (Amazon, frete R$ 57,48) · 28/11 20:09 R$ 2.001,00 (ML) · 28/11 20:33 R$ 2.180,00 (ML). Menor preço já visto: R$ 1.795,00.
+- **Radar:** nenhum alerta novo do S40 Pro; a fila do piloto segue com 0 alerta desse produto e a oferta do Promobit não voltou a aparecer desde 27/11 10:10.
+
+### Pendências
+
+- [ ] Conferir no carrinho da Bonati o total com o cupom `BONATICOMPANY`, o frete e a garantia, e comparar com o Paraguai (diferença de ~R$ 800) antes de decidir.
+- [ ] Se a pressa for do calor, a Bonati é a opção brasileira mais barata hoje; se houver paciência, o radar continua vigiando o ML e o Promobit de 5 em 5 minutos.
+
 ## Sessão 28/11/2026 (15h41): recote do Xiaomi S40 Pro
 
 - **Brasil, recote ao vivo (`fonte=web`):** a vitrine pública do [Mercado Livre via Gatry](https://meli.la/2xCjJ3p) exibiu **R$ 1.967,00 no Pix**. Na [Amazon `B0FD9CXF2W`](https://www.amazon.com.br/dp/B0FD9CXF2W), o coletor viu **R$ 2.041,55 + R$ 57,48 de frete = R$ 2.099,03 entregue**, vendido por **Inspiravendas**. A página da [Bonati](https://www.bonaticompany.com.br/aspiradores/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) exibiu **R$ 1.992,39 à vista com desconto** ou **R$ 2.097,25 em 12x sem juros**. O anúncio do KaBuM aparece **esgotado**. A oferta do Promobit por **R$ 1.749,72** está **encerrada** e foi descartada.
