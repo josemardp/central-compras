@@ -15,6 +15,12 @@
 
 - [ ] Conferir no carrinho do Mercado Livre ou da Amazon o frete, o vendedor, a garantia e o total final do S40 Pro antes de escolher; não promover a oferta de R$ 1.749,72 porque ela está encerrada.
 
+## Sessão 28/11/2026: guia da parede úmida da garagem
+
+- Guia em PDF de oito páginas com vistoria, reparo localizado, aplicação das tintas, cálculo de consumo e conferência do serviço. Cópia local em `exports/output/pdf/guia-recuperacao-parede-garagem.pdf`.
+- A [ficha da KEIM Soldalit](https://www.keim.com/documents/en-GB/723/TM_Soldalit_EN-EN.pdf) indica fachada, sd ≤ 0,01 m e exclusão expressa de substrato com eflorescência. A [Kröten Ecossílica](https://loja.krotentintas.com.br/tinta-mineral-ecossilica-cor) é indicada pela fabricante para interior e exterior. Valor de sd, teor orgânico atual e compatibilidade do ciclo com o reboco ainda precisam de confirmação.
+- Os dois processos continuam em pesquisa e sem cotação registrada. A vistoria define quanto reboco pode ser preservado e quanto precisa ser recuperado. Solicitar ao suporte da KÖSTER a ficha aplicável ao lote, pois as versões brasileira e internacional consultadas diferem na água de mistura e na espera após a ponte de aderência.
+
 ## Sessão 27/11/2026 (noite): histórico de Black Friday e sazonalidade dos splits
 
 - **IPCA Brasil, subitem Ar-condicionado:** nos ciclos de novembro de 2023, 2024 e 2025, dezembro subiu 8,56%, 1,76% e 1,16% sobre novembro, respectivamente. Janeiro terminou 11,22%, 1,64% e 2,74% acima de novembro, pela composição das variações de dezembro e janeiro. Estendendo de nov/2012–jan/2013 a nov/2025–jan/2026, dezembro subiu em 13 de 14 ciclos e janeiro ficou acima de novembro em 12 de 14 (mediana +2,41%). Abril ficou abaixo de janeiro em 10 de 14 ciclos. Fontes no IBGE: [até 2019](https://sidra.ibge.gov.br/tabela/1419) e [desde 2020](https://sidra.ibge.gov.br/tabela/7060). A série é mensal e nacional, sem identificar o menor preço diário de cada modelo.
