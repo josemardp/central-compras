@@ -3,6 +3,7 @@
 ## Estado atual
 
 - Estado: pesquisando
+- Guia de obra: [V4 em Markdown](03-guia-recuperacao.md), com vistoria, reparo localizado, avaliação de barreira, cálculo de materiais e fichas técnicas.
 - Proxima acao: Josemar faz o teste da parede (raspar janela, bater com o cabo, medir altura do dano, olhar apos chuva, fotos com trena); depois pedir a KOSTER Brasil parecer escrito, indicacao de aplicador e orcamento
 - Decisao aberta: Caminho A escolhido em 17/10 (reboco de saneamento so onde estiver podre + tinta silicato no projeto 2026-tinta-silicato-parede-garagem). Falta escolher qual reboco: KOSTER, KEIM, Remmers, Mapei ou Diasen
 
