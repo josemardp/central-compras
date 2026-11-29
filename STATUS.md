@@ -19,6 +19,20 @@
 - [ ] Conferir no carrinho da Bonati o total com o cupom `BONATICOMPANY`, o frete e a garantia, e comparar com o Paraguai (diferença de ~R$ 800) antes de decidir.
 - [ ] Se a pressa for do calor, a Bonati é a opção brasileira mais barata hoje; se houver paciência, o radar continua vigiando o ML e o Promobit de 5 em 5 minutos.
 
+## Sessão 29/11/2026 (00h20): a oferta do Paraguai NÃO entrega em Araçatuba
+
+- **Loja e preço de origem:** a oferta de **US$ 212,00** é da **Shopping China (Paraguai)**, SKU **1031077**, pelo link "VER NO SITE DA LOJA" do [Compras Paraguai](https://www.comprasparaguai.com.br/aspirador-robo-xiaomi-s40-pro-bivolt-branco__5549516/). A página da loja no [.com.py](https://www.shoppingchina.com.py/producto/1031077) marca **INDISPONIBLE / "Consultar"** para compra online e deixa claro: *"Precio en U$ bajo régimen de turismo, no incluye I.V.A."* e *"Precios en dólares válidos sólo en Ciudad del Este"*.
+- **A loja não entrega no exterior:** a [página de entregas](https://www.shoppingchina.com.py/entrega) cobre **todo o Paraguai** (logística AEX, porte por peso/volumétrico, 96 h estimadas, porta a porta, rastreio) e a [FAQ](https://www.shoppingchina.com.py/preguntas) responde sobre entrega internacional: *"Currently we realizar entregas al exterior. Limitamos las entregas al territorio paraguayo"* (no international delivery). O próprio [Compras Paraguai](https://www.comprasparaguai.com.br/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt_66296/) avisa: *"Compra online válida apenas dentro do Paraguai"*.
+- **Filiais todas no Paraguai:** [CDE (Av. Luis María Argaña), Saltos del Guaira e Pedro Juan Caballero](https://www.shoppingchina.com.py/filiais). Nenhuma loja física brasileira.
+- **Irmã brasileira:** o link do Comparas Paraguai aponta para `https://www.shoppingchina.com.br/produto/1031077`, hoje **em manutenção (HTTP 503)**. A versão arquivada da [garantia BR](https://www.shoppingchina.com.br/garantia) (jan/2026) cita a Lei 4.868/Comércio Eletrônico brasileira e 5 dias úteis, mas restringe o reenvio de garantia a endereços **dentro do território paraguaio**. [VERIFICAR] quando o site voltar: se há estoque, preço em BRL, frete para Araçatuba e garantia nacional.
+- **Conclusão prática:** R$ 1.206,28 é **preço de vitrine em Ciudad del Este**, não preço entregue em casa. Para o robô chegar em Araçatuba só há (a) ir pessoalmente, levando na bagagem (cota de US$ 500 por pessoa, por via terrestre, sem imposto, conforme o [Compras Paraguai](https://www.comprasparaguai.com.br/compras-paraguai)) ou (b) despachante/transportadora, com imposto de importação e frete a cotar. Em ambos os casos **sem garantia oficial da Xiaomi no Brasil**. [VERIFICAR] com a transportadora o custo real de imposto + frete, porque isso pode consumir a economia de ~R$ 800 frente à Bonati.
+- **Comparação de referência (Brasil, hoje):** Bonati R$ 1.992,39 à vista + R$ 9,90 de frete = **R$ 2.002,29 entregue**, com garantia nacional.
+
+### Pendências
+
+- [ ] Conferir quando `shoppingchina.com.br` voltar da manutenção: preço em BRL, frete para o CEP de Araçatuba e garantia nacional do S40 Pro.
+- [ ] SeJosemar cogitar ir ao Paraguai, cotar imposto + frete da transportadora antes de decidir, e considerar a cota de US$ 500 e a declaração na bagagem.
+
 ## Sessão 28/11/2026 (15h41): recote do Xiaomi S40 Pro
 
 - **Brasil, recote ao vivo (`fonte=web`):** a vitrine pública do [Mercado Livre via Gatry](https://meli.la/2xCjJ3p) exibiu **R$ 1.967,00 no Pix**. Na [Amazon `B0FD9CXF2W`](https://www.amazon.com.br/dp/B0FD9CXF2W), o coletor viu **R$ 2.041,55 + R$ 57,48 de frete = R$ 2.099,03 entregue**, vendido por **Inspiravendas**. A página da [Bonati](https://www.bonaticompany.com.br/aspiradores/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) exibiu **R$ 1.992,39 à vista com desconto** ou **R$ 2.097,25 em 12x sem juros**. O anúncio do KaBuM aparece **esgotado**. A oferta do Promobit por **R$ 1.749,72** está **encerrada** e foi descartada.
