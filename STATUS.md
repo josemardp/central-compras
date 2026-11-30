@@ -5,7 +5,20 @@
 > `projetos/<projeto>/processo.md`, ou rodando
 > `python scripts/central_compras.py status projetos/<projeto>`.
 
-## Sessão 28/11/2026 (noite, 20h33): novo recote do Xiaomi S40 Pro
+## Sessão 30/11/2026: tintas da Epson L3250 (garrafas 544), comprado na Amazon
+
+- **Origem:** relatório de outra IA (parte 1 de 2, a parte 2 nunca chegou), conferido ao vivo no Chrome do Josemar (`fonte=web`). Não virou projeto em `projetos/`; registro só aqui.
+- **Mercado Livre, loja oficial Epson (AMO PACOTES):** kit 4 cores R$ 199,99 (de R$ 269,99), frete grátis, chegava 02/12 no endereço de casa, em estoque, 4,9★ em 53 mil avaliações. Confirmado.
+- **Amazon, kit original 4 cores, vendedor QUEEN ESTILO E VARIEDADES (`B09RNB1FKQ`, código T544520-4P):** R$ 169,95, grátis, chegava 01/12 (CEP do Chrome, não necessariamente o de casa). A página mostra "500+ pedidos" e "1+ ano na Amazon"; o relatório dizia nota 1 de 5 com 2 avaliações, **não confirmado**. REPRINT (`B07RM8P3Q7`) R$ 187,39 em 07/12. Avulsas vendidas pela Amazon somam ~R$ 214.
+- **Armadilha:** kits "Magenta, Amarelo, Ciano" (`B09JKWMF4Z`, `B09JKXGSLG`) são de 3 cores, sem o preto.
+- **Código final 22 (T544122-BR):** versão brasileira de original vendida pela Amazon; a Epson não explica a diferença para o 20 (T544120-AL) em fonte que eu tenha achado.
+- **Paralelas:** kits 4 cores de R$ 45 a R$ 68 na Amazon. Manuais Epson de tanque avisam que tinta não original pode causar danos fora da garantia (cláusula exata do certificado da L3250 não localizada).
+- **Decisão do Josemar:** comprou na Amazon (informado no chat). Vendedor e valor pagos não foram informados.
+
+### Pendências
+
+- [ ] Josemar informar se foi o kit da QUEEN a R$ 169,95 e conferir o recebimento (lacre, 4 cores, código).
+
 
 - **Brasil, recote ao vivo (`fonte=web`):** o [Mercado Livre via vitrine Gatry](https://meli.la/2xCjJ3p) subiu para **R$ 2.180,00 no Pix** (era R$ 1.967,00 às 15h41 e R$ 2.001,00 às 20h09), movimento de alta no fim do dia. Na [Amazon `B0FD9CXF2W`](https://www.amazon.com.br/dp/B0FD9CXF2W) o coletor viu **R$ 2.080,50 + R$ 202,48 de frete = R$ 2.282,98**, vendido por **MEGAZINE**. O [KaBuM](https://www.kabum.com.br/produto/1069144/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) continua **esgotado** (R$ 2.450,00, INJETEPARTS).
 - **Melhor preço brasileiro vivo agora:** [Bonati](https://www.bonaticompany.com.br/aspiradores/robo-de-limpeza-xiaomi-robot-vacuum-s40-pro-bivolt) com **R$ 1.992,39 à vista** (schema Offer, disponibilidade em estoque) ou R$ 2.097,25 em 12x sem juros. Frete **R$ 9,90 fixo** no Sul, Sudeste, DF e Fortaleza, sem pedido mínimo (Araçatuba entra), então **R$ 2.002,29 entregue**. Cupom de primeira compra `BONATICOMPANY` anunciado, valor do desconto ainda não conferido.
