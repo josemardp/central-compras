@@ -1,0 +1,14 @@
+# Modelo de perfil de contexto do comprador (repositorio publico).
+#
+# O perfil real fica no repositorio privado `dados/config/perfil.yaml`
+# (clonado em `dados/` a partir de `josemardp/central-compras-dados`).
+# Campo desconhecido fica vazio ou com [VERIFICAR].
+
+local:
+  regiao: "[VERIFICAR]"
+  tensao_tomada: "127V padrao"
+  clima: "[VERIFICAR]"
+
+equipamentos: []
+imovel: {}
+preferencias: []

@@ -1,0 +1,8 @@
+id: "{{produto_id}}"
+categoria: "{{categoria}}"
+nome: "{{nome}}"
+marca: "{{marca}}"
+
+atributos: {}
+
+proveniencia: null
