@@ -153,8 +153,10 @@ def cmd_testar_envio(args) -> int:
         return 2
     from . import canais
 
+    from . import envio
+
     texto = f"🧪 *Radar de compras:* teste de envio ({dt.datetime.now():%d/%m %H:%M}). Pode ignorar."
-    ok, info = canais.enviar_whatsapp(texto)
+    ok, info = envio.chamar(canais.enviar_whatsapp, texto)
     print(f"ok={ok} | {info}")
     return 0 if ok else 1
 

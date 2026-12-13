@@ -282,7 +282,9 @@ def processar_oferta(
     )
     modo = "sombra"
     if acao == "enviar" and enviar_fn is not None:
-        ok, info = enviar_fn(msg)
+        from . import envio
+
+        ok, info = envio.chamar(enviar_fn, msg, f"alerta:{oferta_id}:{envio.hash_texto(msg)}")
         modo, porque = ("real", info) if ok else ("falha", info)
         if not ok:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
@@ -337,10 +339,15 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
         if n_desc:
             print(f"[fila] {n_desc} alerta(s) que esperavam envio foram descartados: alertas desligados")
     # Alertas que ficaram na fila: entrega dentro do TTL, ou revalida na fonte, ou descarta.
+    # S02: falha na drenagem (canal, banco, revalidacao) NUNCA impede a coleta. O item continua na fila e o motivo aparece.
     if enviar_fn is not None and persistir:
-        revalidar = revalidar_oferta if regras.get("alertas", {}).get("revalidar_antes_de_enviar", True) else None
-        for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora):
-            print(f"[fila] id={_id} ok={ok_r} | {info_r}")
+        try:
+            revalidar = revalidar_oferta if regras.get("alertas", {}).get("revalidar_antes_de_enviar", True) else None
+            for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora):
+                print(f"[fila] id={_id} ok={ok_r} | {info_r}")
+        except Exception as exc:  # noqa: BLE001
+            total["fila_erro"] = type(exc).__name__
+            print(f"[fila] drenagem interrompida ({type(exc).__name__}); itens continuam na fila e a coleta segue")
 
     for fid, fcfg in fontes.items():
         if not fcfg.get("habilitada", True) or fid not in coletores:

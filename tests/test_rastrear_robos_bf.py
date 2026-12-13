@@ -176,9 +176,11 @@ class RastrearRobosTest(unittest.TestCase):
             mock.patch.object(rr.subprocess, "run", side_effect=fake_run),
             mock.patch.object(rr, "_enviar_com_retentativas", side_effect=RuntimeError("boom")),
         ):
-            with self.assertRaises(RuntimeError):
-                rr.enviar_whatsapp("oi")
+            # S02: o canal nunca levanta; erro inesperado sem Enter registrado vira falha antes do envio.
+            ok, info = rr.enviar_whatsapp("oi")
 
+        self.assertFalse(ok)
+        self.assertTrue(info.startswith("[falha_antes_envio]"), info)
         self.assertEqual([c[2] for c in chamadas], ["pegar", "soltar"])
 
     def test_enviar_whatsapp_aborta_quando_posse_ocupada(self):
@@ -205,84 +207,8 @@ class RastrearRobosTest(unittest.TestCase):
         mock_envio.assert_not_called()
         mock_soltar.assert_not_called()
 
-    def test_enviar_uma_vez_aborta_se_cabecalho_mudar_antes_do_enter(self):
-        class FakeLocator:
-            def __init__(self, inner_texts=None, count_val=1, text_val=""):
-                self._inner_texts = inner_texts or []
-                self._count = count_val
-                self._text = text_val
-                self.first = self
-
-            def count(self):
-                return self._count
-
-            def inner_text(self):
-                return self._text() if callable(self._text) else self._text
-
-            def click(self):
-                pass
-
-            def locator(self, _sel):
-                return self
-
-            def all_inner_texts(self):
-                return self._inner_texts
-
-        headers = iter(["Anotacoes", "Anotacoes", "Mocidade e irmandade"])
-        pressionadas = []
-
-        class FakeKeyboard:
-            def press(self, key):
-                pressionadas.append(key)
-
-            def insert_text(self, _txt):
-                pass
-
-        box = FakeLocator(inner_texts=["linha 1"])
-        header_loc = FakeLocator(count_val=1, text_val=lambda: next(headers))
-
-        class FakePage:
-            url = "https://web.whatsapp.com/"
-            keyboard = FakeKeyboard()
-
-            def locator(self, sel):
-                if sel == "#main header":
-                    return header_loc
-                if sel == '#main footer div[contenteditable="true"]':
-                    return box
-                return FakeLocator()
-
-            def wait_for_selector(self, *_args, **_kwargs):
-                pass
-
-        class FakeCtx:
-            pages = [FakePage()]
-
-        class FakeBrowser:
-            contexts = [FakeCtx()]
-
-        class FakePlaywright:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                pass
-
-            class chromium:
-                @staticmethod
-                def connect_over_cdp(_url):
-                    return FakeBrowser()
-
-        with (
-            mock.patch.object(rr, "carregar_destino_config", return_value="Anotacoes"),
-            mock.patch.object(rr, "sync_playwright", return_value=FakePlaywright()),
-        ):
-            ok, info = rr._enviar_uma_vez(["linha 1"])
-
-        self.assertFalse(ok)
-        self.assertIn("Cabecalho mudou antes do envio", info)
-        self.assertNotIn("Enter", pressionadas)
-        self.assertEqual(pressionadas[-2:], ["Control+A", "Backspace"])
+    # S02: o antigo teste do cabecalho por TEXTO saiu. A conversa agora e conferida pelo id da conta; a troca de conversa
+    # antes do Enter esta em tests/test_envio_seguro.py (AntesDoEnterTest.test_troca_de_chat_depois_de_digitar).
 
 
 if __name__ == "__main__":

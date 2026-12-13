@@ -377,5 +377,7 @@ def mensagem_de_teste(corpo_alerta: str) -> str:
 def _enviar_teste(corpo: str) -> dict[str, Any]:
     from . import canais
 
-    ok, info = canais.enviar_whatsapp(mensagem_de_teste(corpo))
+    from . import envio
+
+    ok, info = envio.chamar(canais.enviar_whatsapp, mensagem_de_teste(corpo))
     return {"ok": ok, "info": info}

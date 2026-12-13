@@ -10,7 +10,8 @@ Atualizado em 13/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 ## Radar de ofertas em várias fontes
 
 - [Plano de implementação](docs/ecossistema/19-plano-radar-multifonte.md) registrado no [PRD, seção 9.1](docs/central-compras-prd-v2.md). A seção 7.1 organiza S01 a S12 e a trilha de lives L1 e L2. Código, alertas e agendamentos preservados.
-- **S01 aprovada após a revisão da S01-R1. Próxima etapa S02.** Corrigir o envio e impedir que uma falha da fila interrompa a coleta. Roteiro em `dados/docs/sprints-radar-claude.md` e parecer em `dados/STATUS.md`, no repositório privado. A entrega real ainda não foi validada.
+- S01 aprovada após a revisão da S01-R1.
+- **S02 executada, aguarda revisão do Codex.** Envio ao WhatsApp com contrato novo em `radar/envio.py`: o destino é conferido pela conta esperada e pelo id do chat próprio, sem título, sem busca e sem os quatro dígitos; o rascunho existente é preservado; sucesso só com mensagem nova aceita pelo serviço; diário grava o Enter antes de apertar e resultado incerto nunca repete sozinho, nem após reinício. O canal nunca levanta exceção e a falha na fila não interrompe a coleta (`radar/varredura.py`). Testes em `tests/test_envio_seguro.py` e `tests/test_envio_isolamento.py`, com página e transporte simulados. **Sem teste no WhatsApp real.** O checkout da operação não foi atualizado: ativar é um `git pull` na máquina oficial, depois da revisão. Detalhes em `dados/STATUS.md`.
 
 ## Pendências
 

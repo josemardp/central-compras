@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import db, historico, maquina, outbox
+from . import db, envio, historico, maquina, outbox
 
 
 def _aviso(msg: str) -> None:
@@ -116,7 +116,8 @@ def executar_ciclo(
         return 0
 
     _t = time.perf_counter()
-    ok, info = enviar_fn(mensagem)
+    # Chave por origem e conteudo: a mesma mensagem nunca aperta Enter duas vezes. O canal nunca derruba o ciclo.
+    ok, info = envio.chamar(enviar_fn, mensagem, f"relatorio:{origem}:{envio.hash_texto(mensagem)}")
     try:
         from . import latencia
         latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duracao_s=round(time.perf_counter() - _t, 2), chars=len(mensagem))
@@ -125,10 +126,16 @@ def executar_ciclo(
     print(f"[ZAP] ok={ok} | {info}")
     if not ok and con is not None:
         outbox.enfileirar(con, mensagem, origem, info)
-        _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
+        if envio.e_incerto(info):
+            _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
+        else:
+            _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
     if ok and con is not None:
-        for _id, ok_r, info_r in outbox.drenar(con, enviar_fn):
-            print(f"[ZAP-REENVIO] id={_id} ok={ok_r} | {info_r}")
+        try:
+            for _id, ok_r, info_r in outbox.drenar(con, enviar_fn):
+                print(f"[ZAP-REENVIO] id={_id} ok={ok_r} | {info_r}")
+        except Exception as exc:  # noqa: BLE001 - o relatorio ja saiu; a fila fica para a proxima rodada
+            _aviso(f"{rotulo}: reenvio da fila falhou ({type(exc).__name__}); itens continuam na fila")
     if con is not None:
         con.close()
     return 0 if ok else 1

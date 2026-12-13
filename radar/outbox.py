@@ -5,6 +5,9 @@
   REVALIDADA na fonte (continua ativa e sem preco pior); senao e descartada com desfecho registrado.
   Alerta nunca e entregue como "ativo" sem essa checagem.
 Nada e marcado enviado sem confirmacao do canal; nada e reenviado duas vezes.
+S02: cada item e enviado com a chave 'outbox:<id>' (radar/envio.py). Resultado [incerto] (Enter sem confirmacao) tira o item
+da fila com desfecho 'incerto_aguarda_reconciliacao': nem o laco nem a fila repetem. Falha comprovadamente anterior ao Enter
+continua pendente, com tentativas + 1, sem criar item novo.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import time
 import sqlite3
 from typing import Any, Callable
 
+from . import envio
 from .db import agora
 
 MAX_TENTATIVAS = 6
@@ -33,8 +37,9 @@ def enfileirar(
     if ttl_min is None:
         ttl_min = TTL_ALERTA_MIN if tipo == "alerta" else TTL_RELATORIO_H * 60
     cur = con.execute(
-        "INSERT INTO outbox (criado_em, origem, texto, tentativas, ultimo_erro, tipo, expira_em, oferta_id) VALUES (?,?,?,1,?,?,?,?)",
-        (_fmt(agora_dt), origem, texto, erro[:300], tipo, _fmt(agora_dt + dt.timedelta(minutes=ttl_min)), oferta_id),
+        "INSERT INTO outbox (criado_em, origem, texto, tentativas, ultimo_erro, tipo, expira_em, oferta_id, desfecho) VALUES (?,?,?,1,?,?,?,?,?)",
+        (_fmt(agora_dt), origem, texto, erro[:300], tipo, _fmt(agora_dt + dt.timedelta(minutes=ttl_min)), oferta_id,
+         envio.desfecho_na_fila(erro)),
     )
     con.commit()
     return int(cur.lastrowid)
@@ -117,7 +122,7 @@ def drenar(
         else:
             texto = f"📬 *Reenvio* (a mensagem das {hora} nao tinha saido na hora)\n\n{texto}"
         _t = time.perf_counter()
-        ok, info = enviar_fn(texto)
+        ok, info = envio.chamar(enviar_fn, texto, f"outbox:{row['id']}")
         try:  # medir nunca derruba a entrega
             from . import latencia
             na_fila = (dt.datetime.now() - dt.datetime.strptime(str(row["criado_em"])[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
@@ -127,6 +132,8 @@ def drenar(
             pass
         if ok:
             con.execute("UPDATE outbox SET enviado_em = ?, ultimo_erro = NULL, desfecho='enviado' WHERE id = ?", (agora(), row["id"]))
+        elif envio.e_incerto(info):
+            con.execute("UPDATE outbox SET desfecho = ?, ultimo_erro = ? WHERE id = ?", (envio.DESFECHO_INCERTO, info[:300], row["id"]))
         else:
             con.execute("UPDATE outbox SET tentativas = tentativas + 1, ultimo_erro = ? WHERE id = ?", (info[:300], row["id"]))
         con.commit()

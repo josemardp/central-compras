@@ -166,8 +166,8 @@ def _destinatario() -> dict[str, str]:
     except Exception:  # noqa: BLE001
         destino = None
     if destino:  # nunca imprime o destino (e dado pessoal): so diz que existe
-        return _i("E4", nome, "OK", "aba do WhatsApp Web aberta; destino do chat configurado (confirme no teste controlado E3 que e o SEU chat)")
-    return _i("E4", nome, "PENDENTE", "aba aberta, mas o chat de destino nao esta em config.json: o envio usa o numero detectado da sessao; confirme no teste controlado E3")
+        return _i("E4", nome, "OK", "aba do WhatsApp Web aberta; conta esperada configurada (o envio confere a conta logada e o id do chat proprio; confirme no teste controlado E3)")
+    return _i("E4", nome, "PENDENTE", "aba aberta, mas a conta esperada nao esta em config.json: sem ela o envio NAO escreve (nao usa mais a conta detectada na sessao)")
 
 
 def veredito(itens: list[dict[str, str]]) -> str:
@@ -272,10 +272,13 @@ def teste_entrega(confirmo: bool = False, *, de_novo: bool = False, enviar_fn=No
         from . import canais
 
         enviar_fn = canais.enviar_whatsapp
+    from . import envio
+
     t_inicio = time.perf_counter()
-    ok, info = enviar_fn(msg)
+    ok, info = envio.chamar(enviar_fn, msg)
     t_fim = time.perf_counter()
-    confirmado = bool(ok and "TESTE DO RADAR" in str(info))
+    # S02: ok so vem com [confirmado] (mensagem nova achada no chat proprio). O canal nao devolve mais trecho do texto.
+    confirmado = bool(ok)
     res.update(enviado=bool(ok), info=str(info)[:200], confirmado_no_chat=confirmado, espera_s=round(t_inicio - t_criacao, 3),
                duracao_s=round(t_fim - t_inicio, 2), ponta_a_ponta_s=round(t_fim - t_criacao, 2))
     latencia.registrar("teste_entrega", ok=bool(ok), espera_s=res["espera_s"], duracao_s=res["duracao_s"], ponta_a_ponta_s=res["ponta_a_ponta_s"],

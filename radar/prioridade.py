@@ -428,7 +428,9 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
         espera = (inicio - dt.datetime.strptime(c["criado_em"], "%Y-%m-%d %H:%M:%S")).total_seconds()
     except ValueError:
         espera = None
-    ok, info = enviar_fn(c["mensagem"])
+    from . import envio
+
+    ok, info = envio.chamar(enviar_fn, c["mensagem"], f"candidato:{c['id']}")
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
