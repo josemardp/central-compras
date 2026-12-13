@@ -154,8 +154,10 @@ class RastrearRobosTest(unittest.TestCase):
         chamadas = []
 
         def fake_run(cmd, **kwargs):
+            # S02-R1: resposta valida do zap-posse.py real ("ok: posse ... com '<quem>' ..."), simulada explicitamente.
             chamadas.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            quem = cmd[cmd.index("--quem") + 1]
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"ok: posse do zap josemardp com '{quem}' ate 13/12 21:00", stderr="")
 
         with (
             mock.patch.object(rr, "ZAP_POSSE_PY", Path(__file__)),
@@ -192,7 +194,9 @@ class RastrearRobosTest(unittest.TestCase):
             ok_posse, msg = rr._adquirir_posse_zap("teste", espera_max_s=0, intervalo_s=0.01)
 
         self.assertFalse(ok_posse)
-        self.assertIn("RECUSADO", msg)
+        # S02-R1: o motivo nao repete a saida do auxiliar (pode trazer o nome de outra sessao).
+        self.assertNotIn("RECUSADO", msg)
+        self.assertIn("outra sessao", msg)
 
         with (
             mock.patch.object(rr.trava, "aguardar", return_value=contextlib.nullcontext()),
@@ -203,7 +207,7 @@ class RastrearRobosTest(unittest.TestCase):
             ok, info = rr.enviar_whatsapp("oi")
 
         self.assertFalse(ok)
-        self.assertIn("RECUSADO", info)
+        self.assertTrue(info.startswith("[posse_ocupada]"), info)
         mock_envio.assert_not_called()
         mock_soltar.assert_not_called()
 

@@ -11,7 +11,7 @@ import json
 import time
 from typing import Any, Callable
 
-from . import alertas, catalogo, cupons, db, historico, latencia, lojas, maquina, outbox, prioridade, qualidade, ranking
+from . import alertas, catalogo, cupons, db, envio, historico, latencia, lojas, maquina, outbox, prioridade, qualidade, ranking
 from .cupons import EXPIRADO, NAO_CONFIRMADO, PROVAVEL, VALIDADO
 from .fontes import FONTES
 from .fontes.base import FonteErro
@@ -298,10 +298,34 @@ def processar_oferta(
     return resumo
 
 
+# Limite do passo no Agendador (config/radar_jobs.yaml, `timeout_min` do passo `varrer` e do `varrer --so`). O envio usa so o
+# que sobra depois da coleta, menos esta margem; se o arquivo nao puder ser lido, valem os padroes abaixo.
+LIMITE_PASSO_PADRAO_S = 360.0
+LIMITE_PASSO_SO_FONTES_PADRAO_S = 240.0
+MARGEM_PASSO_S = 30.0
+
+
+def _limite_passo_s(so_fontes: list[str] | None) -> float:
+    padrao = LIMITE_PASSO_SO_FONTES_PADRAO_S if so_fontes else LIMITE_PASSO_PADRAO_S
+    try:
+        from . import jobs
+
+        limites = []
+        for job in (jobs.carregar_config().get("jobs") or {}).values():
+            for passo in job.get("passos") or []:
+                cmd = [str(x) for x in passo.get("comando") or []]
+                if "varrer" in cmd and ("--so" in cmd) == bool(so_fontes):
+                    limites.append(float(passo.get("timeout_min", 10)) * 60.0)
+        return min(limites) if limites else padrao
+    except Exception:  # noqa: BLE001 - na duvida, o padrao conservador
+        return padrao
+
+
 def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False, *,
              coletores: dict[str, Callable] | None = None, enviar_fn: Callable | None = None,
              agora: dt.datetime | None = None, fontes_cfg: dict[str, Any] | None = None, so_fontes: list[str] | None = None) -> int:
     _tc = time.perf_counter()
+    _inicio_mono = time.monotonic()
     agora = agora or dt.datetime.now()
     if fontes_cfg is None and coletores is None:  # uso real (nao teste): respeita a maquina oficial
         pode, motivo = maquina.pode_rodar()
@@ -338,17 +362,6 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
         n_desc = outbox.descartar_alertas(con, "alertas desligados na configuracao")
         if n_desc:
             print(f"[fila] {n_desc} alerta(s) que esperavam envio foram descartados: alertas desligados")
-    # Alertas que ficaram na fila: entrega dentro do TTL, ou revalida na fonte, ou descarta.
-    # S02: falha na drenagem (canal, banco, revalidacao) NUNCA impede a coleta. O item continua na fila e o motivo aparece.
-    if enviar_fn is not None and persistir:
-        try:
-            revalidar = revalidar_oferta if regras.get("alertas", {}).get("revalidar_antes_de_enviar", True) else None
-            for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora):
-                print(f"[fila] id={_id} ok={ok_r} | {info_r}")
-        except Exception as exc:  # noqa: BLE001
-            total["fila_erro"] = type(exc).__name__
-            print(f"[fila] drenagem interrompida ({type(exc).__name__}); itens continuam na fila e a coleta segue")
-
     for fid, fcfg in fontes.items():
         if not fcfg.get("habilitada", True) or fid not in coletores:
             continue
@@ -437,18 +450,35 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
         latencia.registrar("fonte", fonte=fid, t_coleta_s=t_coleta, n=len(ofertas), t_classif_ms_med=_med(t_classif), t_classif_ms_max=round(max(t_classif), 2) if t_classif else None,
                            n_candidatos=len(t_cand), t_candidato_ms_med=_med(t_cand))
 
-    # DESPACHO: rankeia todos os candidatos pendentes e aplica orcamento, anti-rajada, anti-repeticao e substituicao.
-    if persistir:
-        _td = time.perf_counter()
-        revalidar_ligada = regras.get("alertas", {}).get("revalidar_antes_de_enviar", True)
-        decisoes = prioridade.despachar(con, regras, enviar_fn, agora,
-                                        revalidar=(lambda oid: revalidar_oferta(con, oid)) if revalidar_ligada else None)
-        for d in decisoes:
-            if d.get("id"):
-                print(f"[prioridade] #{d['id']} {d['produto']} {d['classe']} pontuacao {d['score']:.0f} -> {d['estado']}: {d['motivo']}")
-        total["alertas"] += sum(1 for d in decisoes if d.get("estado") == "enviado")
-        latencia.registrar("despacho", t_despacho_s=round(time.perf_counter() - _td, 3), decisoes=len([d for d in decisoes if d.get("id")]))
-        latencia.registrar("ciclo", t_ciclo_s=round(time.perf_counter() - _tc, 2), fontes=tentou)
+    # ENVIO, so depois de TODA a coleta registrada no banco (S02-R1): o WhatsApp nunca consome o tempo das fontes. O que o
+    # canal fizer daqui em diante (trava, posse, zap-vivo, confirmacao) cabe no que sobra do limite do passo, com folga; sem
+    # tempo, o envio nem comeca e o item continua na fila.
+    orcamento_s = max(0.0, _limite_passo_s(so_fontes) - MARGEM_PASSO_S - (time.monotonic() - _inicio_mono))
+    total["orcamento_envio_s"] = round(orcamento_s, 1)
+    with envio.prazo(orcamento_s):
+        # Alertas que ficaram na fila: entrega dentro do TTL, ou revalida na fonte, ou descarta.
+        # Falha na drenagem (canal, banco, revalidacao) nunca derruba a varredura. O item continua na fila e o motivo aparece.
+        if enviar_fn is not None and persistir:
+            try:
+                revalidar = revalidar_oferta if regras.get("alertas", {}).get("revalidar_antes_de_enviar", True) else None
+                for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora):
+                    print(f"[fila] id={_id} ok={ok_r} | {info_r}")
+            except Exception as exc:  # noqa: BLE001
+                total["fila_erro"] = type(exc).__name__
+                print(f"[fila] drenagem interrompida ({type(exc).__name__}); itens continuam na fila")
+
+        # DESPACHO: rankeia todos os candidatos pendentes e aplica orcamento, anti-rajada, anti-repeticao e substituicao.
+        if persistir:
+            _td = time.perf_counter()
+            revalidar_ligada = regras.get("alertas", {}).get("revalidar_antes_de_enviar", True)
+            decisoes = prioridade.despachar(con, regras, enviar_fn, agora,
+                                            revalidar=(lambda oid: revalidar_oferta(con, oid)) if revalidar_ligada else None)
+            for d in decisoes:
+                if d.get("id"):
+                    print(f"[prioridade] #{d['id']} {d['produto']} {d['classe']} pontuacao {d['score']:.0f} -> {d['estado']}: {d['motivo']}")
+            total["alertas"] += sum(1 for d in decisoes if d.get("estado") == "enviado")
+            latencia.registrar("despacho", t_despacho_s=round(time.perf_counter() - _td, 3), decisoes=len([d for d in decisoes if d.get("id")]))
+            latencia.registrar("ciclo", t_ciclo_s=round(time.perf_counter() - _tc, 2), fontes=tentou)
     print(f"[varredura] {total}")
     con.close()
     return 1 if tentou and total["fontes_ok"] == 0 else 0

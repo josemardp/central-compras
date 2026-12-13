@@ -5,9 +5,10 @@
   REVALIDADA na fonte (continua ativa e sem preco pior); senao e descartada com desfecho registrado.
   Alerta nunca e entregue como "ativo" sem essa checagem.
 Nada e marcado enviado sem confirmacao do canal; nada e reenviado duas vezes.
-S02: cada item e enviado com a chave 'outbox:<id>' (radar/envio.py). Resultado [incerto] (Enter sem confirmacao) tira o item
-da fila com desfecho 'incerto_aguarda_reconciliacao': nem o laco nem a fila repetem. Falha comprovadamente anterior ao Enter
-continua pendente, com tentativas + 1, sem criar item novo.
+S02: cada item e enviado com a chave 'outbox:<id>' (radar/envio.py). Resultado [incerto] (disparo sem confirmacao) tira o
+item da fila com desfecho 'incerto_aguarda_reconciliacao': nem o laco nem a fila repetem. Falha comprovadamente anterior ao
+disparo continua pendente, com tentativas + 1, sem criar item novo. S02-R1: `aplicar_reconciliacao` so promove a 'enviado' o
+que a leitura do canal confirmou (comando `radar envio-reconciliar`); nunca devolve item incerto a fila.
 """
 
 from __future__ import annotations
@@ -141,3 +142,27 @@ def drenar(
         if not ok:
             break  # canal instavel: nao insiste com as demais agora
     return resultados
+
+
+def aplicar_reconciliacao(con: sqlite3.Connection, resultados: list[dict[str, Any]]) -> list[int]:
+    """Marca como enviados os itens da fila em `incerto_aguarda_reconciliacao` cuja tentativa a leitura do canal CONFIRMOU.
+    Item da propria fila pela chave `outbox:<id>`; relatorio ou alerta que entrou incerto, pelo hash do texto. Nada volta a
+    ficar pendente: o que nao foi confirmado continua bloqueado."""
+    marcados: list[int] = []
+    incertos = con.execute("SELECT id, texto FROM outbox WHERE desfecho = ?", (envio.DESFECHO_INCERTO,)).fetchall()
+    for r in resultados:
+        if r.get("estado") != "confirmado":
+            continue
+        ch = str(r.get("chave") or "")
+        if ch.startswith("outbox:") and ch[7:].isdigit():
+            alvos = [row["id"] for row in incertos if row["id"] == int(ch[7:])]
+        else:
+            alvos = [row["id"] for row in incertos if r.get("hash_texto") and envio.hash_texto(row["texto"]) == r["hash_texto"]]
+        for oid in alvos:
+            if oid in marcados:
+                continue
+            con.execute("UPDATE outbox SET desfecho='enviado', enviado_em=?, ultimo_erro=? WHERE id=? AND desfecho=?",
+                        (agora(), "[confirmado] reconciliado pela leitura do canal", oid, envio.DESFECHO_INCERTO))
+            marcados.append(oid)
+    con.commit()
+    return marcados

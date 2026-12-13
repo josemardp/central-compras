@@ -32,7 +32,10 @@ class Base(unittest.TestCase):
                   mock.patch.object(rr, "ZAP_POSSE_PY", Path(self._tmp.name) / "sem-posse.py"),
                   mock.patch.object(rr, "ZAP_VIVO_JS", Path(__file__)),          # "existe": o ramo do node roda
                   mock.patch.object(rr.subprocess, "run", side_effect=_estoura_zap_vivo),
-                  mock.patch.object(rr.time, "sleep", lambda *_: None)):
+                  mock.patch.object(rr.time, "sleep", lambda *_: None),
+                  # Posse da aba simulada explicitamente (S02-R1): sem ela o envio nem chega ao zap-vivo.
+                  mock.patch.object(rr, "_adquirir_posse_zap", return_value=(True, "posse simulada")),
+                  mock.patch.object(rr, "_soltar_posse_zap")):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._tmp.cleanup)

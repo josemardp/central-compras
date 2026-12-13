@@ -116,7 +116,7 @@ def executar_ciclo(
         return 0
 
     _t = time.perf_counter()
-    # Chave por origem e conteudo: a mesma mensagem nunca aperta Enter duas vezes. O canal nunca derruba o ciclo.
+    # Chave por origem e conteudo: a mesma mensagem nunca e disparada duas vezes. O canal nunca derruba o ciclo.
     ok, info = envio.chamar(enviar_fn, mensagem, f"relatorio:{origem}:{envio.hash_texto(mensagem)}")
     try:
         from . import latencia

@@ -10,6 +10,7 @@ Comandos principais:
   varrer               um ciclo de descoberta de ofertas e cupons (fontes publicas)
   cupom "<texto>"      mostra como o motor interpreta um texto promocional
   fila                 mensagens pendentes de reenvio (WhatsApp)
+  envio-reconciliar    le o chat proprio e confirma tentativas incertas pelo id da mensagem (nunca envia)
 """
 
 from __future__ import annotations
@@ -159,6 +160,29 @@ def cmd_testar_envio(args) -> int:
     ok, info = envio.chamar(canais.enviar_whatsapp, texto)
     print(f"ok={ok} | {info}")
     return 0 if ok else 1
+
+
+def cmd_envio_reconciliar(args) -> int:
+    """Somente leitura do canal: confirma tentativas sem desfecho achando a mensagem com o id registrado. Nunca envia."""
+    from .envio import DiarioIlegivel
+
+    raiz = str(caminhos.RAIZ)
+    if raiz not in sys.path:
+        sys.path.insert(0, raiz)
+    from scripts import rastrear_robos_bf as rr
+
+    res = rr.reconciliar_incertos()
+    for r in res:
+        print(f"{r['chave']}: {r['estado']} | {r['motivo']}")
+    con = db.abrir()
+    try:
+        marcados = outbox.aplicar_reconciliacao(con, res)
+    except DiarioIlegivel:
+        marcados = []
+    finally:
+        con.close()
+    print(f"tentativas lidas: {len(res)}; itens da fila promovidos a enviado: {len(marcados)}")
+    return 0 if all(r["estado"] == "confirmado" for r in res) else 1
 
 
 def cmd_alertas(args) -> int:
@@ -636,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("produtos").set_defaults(fn=cmd_produtos)
     sub.add_parser("fila").set_defaults(fn=cmd_fila)
+    sub.add_parser("envio-reconciliar", help="le o chat proprio e confirma tentativas incertas (nunca envia)").set_defaults(fn=cmd_envio_reconciliar)
 
     p = sub.add_parser("varrer", help="um ciclo de descoberta de ofertas")
     p.add_argument("--sem-enviar", action="store_true", help="classifica e registra, mas nao envia ao WhatsApp")

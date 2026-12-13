@@ -1,7 +1,9 @@
-"""S02: entrega segura no WhatsApp com transporte e pagina SIMULADOS.
+"""S02 e S02-R1: entrega segura no WhatsApp com transporte e pagina SIMULADOS.
 
-A aba falsa responde as mesmas operacoes que a PortaPlaywright pede (wa-js por `evaluate`, caixa de texto e teclado), entao o
-codigo real de rastrear_robos_bf roda de ponta a ponta sem navegador. Telefone, ids e titulos sao ficticios. Sem WhatsApp real.
+A aba falsa responde as operacoes que a PortaPlaywright pede pela wa-js (`evaluate`): estado, chats, gerar_id, enviar e msg
+(S02-R1), e ainda as da S02 (abrir, mensagens, busca, caixa de texto e teclado), para que o mesmo arquivo rode contra o codigo
+anterior e mostre a diferenca. A operacao `enviar` segue o contrato da ponte (conferencia antes do disparo, sem criar chat);
+o JS real da ponte e exercitado a parte em test_envio_r1.PonteJsTest. Telefone, ids e titulos sao ficticios. Sem WhatsApp real.
 Regressao de C1 a C4 da simulacao da S01 (dados/docs/radar-s01/simulacao_s01.py) mais os cenarios da S02.
 """
 
@@ -42,6 +44,8 @@ class AbaFalsa:
         self.gancho_pre_enter = None        # roda na 1a leitura de estado depois de digitar (troca de chat, edicao)
         self.ajuste_corpo = None            # como o servico grava o corpo (ex.: espacos ajustados)
         self.acoes = Counter()
+        self.ganchos = {}                   # op -> fn(aba), chamado antes de responder a operacao (S02-R1)
+        self.falha_no_disparo = False       # a ponte levanta depois de disparar (resultado incerto)
         self._sel = False
         self._seq = 0
 
@@ -52,6 +56,8 @@ class AbaFalsa:
     # ---------- wa-js
     def js(self, a):
         op = a["op"]
+        if op in self.ganchos:
+            self.ganchos[op](self)
         if op == "estado":
             if self.acoes["digitar"] and self.gancho_pre_enter and not self.acoes["gancho"]:
                 self.acoes["gancho"] += 1
@@ -77,7 +83,57 @@ class AbaFalsa:
             return out
         if op == "busca":
             return self.busca
+        if op == "gerar_id":
+            if not self.pronto:
+                raise RuntimeError("wa-js nao pronta")
+            self.acoes["gerar_id"] += 1
+            self._seq += 1
+            return f"true_{a['id']}_G{self._seq:06d}AB"
+        if op == "enviar":
+            return self._enviar(a)
+        if op == "msg":
+            if self.falha_ao_ler_depois_do_enter and self.disparos():
+                raise TimeoutError("Timeout 30000ms exceeded (simulado)")
+            for cid, c in self.chats.items():
+                for m in c["msgs"]:
+                    if m["id"] == a["id"]:
+                        if len(m["acks"]) > 1:
+                            m["acks"].pop(0)
+                        return {"existe": True, "fromMe": m["fromMe"], "remote": cid, "ack": m["acks"][0], "body": m["body"]}
+            return {"existe": False}
         raise AssertionError(op)
+
+    def _enviar(self, a):
+        """Contrato da ponte: confere tudo antes de disparar e nunca cria chat. Dispara no id pedido, nao no foco."""
+        if not self.pronto:
+            return {"enviado": False, "motivo": "nao_pronta"}
+        dig = self.conta.split("@")[0].split(":")[0] if self.conta.endswith("@c.us") else ""
+        if not a.get("conta") or dig != a["conta"]:
+            return {"enviado": False, "motivo": "conta"}
+        proprios = [x for x in (f"{dig}@c.us" if dig else None, self.lid if str(self.lid).endswith("@lid") else None) if x]
+        if a["id"] not in proprios:
+            return {"enviado": False, "motivo": "fora_da_identidade"}
+        if a["id"] not in self.chats:
+            return {"enviado": False, "motivo": "chat_ausente"}
+        if not str(a.get("msg_id", "")).startswith(f"true_{a['id']}_"):
+            return {"enviado": False, "motivo": "id_invalido"}
+        if any(m["id"] == a["msg_id"] for c in self.chats.values() for m in c["msgs"]):
+            return {"enviado": False, "motivo": "id_ja_usado"}
+        self.acoes["enviar"] += 1
+        if self.enter_envia:
+            self.chats[a["id"]]["msgs"].append({"id": a["msg_id"], "fromMe": True, "t": int(dt.datetime.now().timestamp()),
+                                                "acks": list(self.acks), "body": (self.ajuste_corpo or (lambda b: b))(a["texto"])})
+        if self.falha_no_disparo:
+            raise TimeoutError("Timeout 30000ms exceeded (simulado, depois do disparo)")
+        return {"enviado": True}
+
+    def disparos(self):
+        """Envios efetivamente tentados: Enter (S02) ou disparo pela ponte (S02-R1)."""
+        return self.acoes["enter"] + self.acoes["enviar"]
+
+    def escritas(self):
+        """Qualquer acao que mexe na aba: abrir conversa, teclado, limpeza ou disparo."""
+        return sum(self.acoes[k] for k in ("abrir", "digitar", "teclado", "limpar", "enter", "enviar", "clique_caixa"))
 
     def mensagem(self, cid, body, from_me=True, ack=1, t=None):
         self._seq += 1
@@ -89,6 +145,7 @@ class AbaFalsa:
         return self.chats[self.ativo]["rascunho"] if self.ativo in self.chats else []
 
     def tecla(self, k):
+        self.acoes["teclado"] += 1
         if k == "Control+A":
             self._sel = True
         elif k == "Backspace" and self._sel:
@@ -108,6 +165,7 @@ class AbaFalsa:
                 self.chats[self.ativo]["rascunho"] = []
 
     def inserir(self, txt):
+        self.acoes["teclado"] += 1
         self.acoes["digitar"] += 1
         r = self.chats[self.ativo]["rascunho"]
         if not r:
@@ -160,7 +218,7 @@ class PaginaFalsa:
 
         loc = Loc()
         loc.first = loc
-        assert sel == rr.COMPOSER, f"seletor inesperado: {sel}"   # a busca e a lateral nunca sao tocadas
+        assert sel == getattr(rr, "COMPOSER", sel), f"seletor inesperado: {sel}"   # a busca e a lateral nunca sao tocadas
         return loc
 
 
@@ -195,6 +253,12 @@ class Base(unittest.TestCase):
                   mock.patch.object(rr.time, "sleep", lambda *_: None)):
             p.start()
             self.addCleanup(p.stop)
+        # Posse da aba SIMULADA explicitamente (S02-R1: sem o auxiliar de posse o envio nao toca na aba).
+        self._p_pegar = mock.patch.object(rr, "_adquirir_posse_zap", return_value=(True, "posse simulada"))
+        self._p_soltar = mock.patch.object(rr, "_soltar_posse_zap")
+        self.posse_pegar = self._p_pegar.start()
+        self.posse_soltar = self._p_soltar.start()
+        self.addCleanup(mock.patch.stopall)
         self.addCleanup(self._tmp.cleanup)
 
     def enviar(self, aba, texto="CORPO_SINTETICO linha 1\n*negrito* linha 2", **kw):
@@ -221,7 +285,8 @@ class DestinoTest(Base):
         self.assertTrue(ok, info)
         self.assertEqual(envio.codigo(info), envio.CONFIRMADO)
         self.assertEqual(len(self.saidas(aba, LID)), 1)
-        self.assertEqual(aba.acoes["enter"], 1)
+        self.assertEqual(aba.disparos(), 1)
+        self.assertEqual(aba.acoes["teclado"], 0, "S02-R1: nenhum teclado global")
         self.assertEqual(aba.busca, "busca anterior do usuario", "a busca nao pode ser alterada")
         self.assert_privado(info, self.diario())
 
@@ -244,7 +309,7 @@ class DestinoTest(Base):
         ok, info = self.enviar(aba)
         self.assertFalse(ok)
         self.assertEqual(envio.codigo(info.split(" (apos")[0]), envio.DESTINO_AMBIGUO)
-        self.assertEqual((aba.acoes["abrir"], aba.acoes["digitar"], aba.acoes["enter"]), (0, 0, 0))
+        self.assertEqual(aba.escritas(), 0)
         self.assert_privado(info)
 
     def test_sem_conta_esperada_configurada_nao_usa_a_conta_logada(self):
@@ -253,15 +318,17 @@ class DestinoTest(Base):
         ok, info = self.enviar(aba)
         self.assertFalse(ok)
         self.assertEqual(envio.codigo(info), envio.DESTINO_AUSENTE)
-        self.assertEqual(aba.acoes["digitar"] + aba.acoes["enter"], 0)
+        self.assertEqual(aba.escritas(), 0)
 
     def test_chat_proprio_inexistente(self):
         aba = AbaFalsa().chat("551191111222@c.us", TELEFONE_CFG)
         ok, info = self.enviar(aba)
         self.assertEqual(envio.codigo(info), envio.DESTINO_AUSENTE)
-        self.assertEqual(aba.acoes["enter"], 0)
+        self.assertEqual(aba.escritas(), 0)
 
     def test_abertura_cai_em_outra_conversa(self):
+        """S02: abrir caia em outra conversa e o envio desistia. S02-R1: o envio nao depende de abrir nem do foco; com a
+        conversa ativa em outro chat o disparo vai ao id do chat proprio e a outra conversa fica intocada."""
         aba = aba_padrao()
         aba.js_original = aba.js
 
@@ -272,9 +339,12 @@ class DestinoTest(Base):
             return aba.js_original(a)
 
         aba.js = abrir_errado
+        aba.ativo = "551191111222@c.us"
         ok, info = self.enviar(aba)
-        self.assertEqual(envio.codigo(info), envio.DESTINO_AMBIGUO)
-        self.assertEqual(aba.acoes["digitar"] + aba.acoes["enter"], 0)
+        self.assertEqual(self.saidas(aba, "551191111222@c.us"), [])
+        self.assertEqual(aba.chats["551191111222@c.us"]["rascunho"], [])
+        self.assertTrue(ok, info)
+        self.assertEqual(len(self.saidas(aba, LID)), 1)
 
 
 class SessaoEPosseTest(Base):
@@ -290,7 +360,7 @@ class SessaoEPosseTest(Base):
             ok, info = self.enviar(aba, tentativas=3)
         self.assertEqual(envio.codigo(info), envio.SESSAO)
         self.assertIn("apos 3 tentativa", info)
-        self.assertEqual(aba.acoes["digitar"], 0)
+        self.assertEqual(aba.escritas(), 0)
 
     def test_c3_tempo_esgotado_no_zap_vivo(self):
         import subprocess
@@ -342,15 +412,18 @@ class SessaoEPosseTest(Base):
 
 
 class AntesDoEnterTest(Base):
+    """S02: rascunho, troca de chat e edicao da caixa faziam o envio desistir (e a troca podia escapar, achado A do Codex).
+    S02-R1: o disparo e amarrado ao id do chat proprio e nao usa caixa nem teclado; o que esta na tela fica intocado e o
+    destino e o conteudo nao mudam."""
+
     def test_rascunho_preexistente_e_preservado(self):
         aba = aba_padrao()
         aba.chats[LID]["rascunho"] = ["rascunho do Josemar"]
         ok, info = self.enviar(aba)
-        self.assertEqual(envio.codigo(info), envio.ANTES_ENTER)
-        self.assertEqual(aba.chats[LID]["rascunho"], ["rascunho do Josemar"])
-        self.assertEqual((aba.acoes["digitar"], aba.acoes["limpar"], aba.acoes["enter"]), (0, 0, 0))
-        self.assertIn("tentativa(s)", info)
-        self.assertIn("apos 1 tentativa", info, "rascunho nao e repetido")
+        self.assertTrue(ok, info)
+        self.assertEqual(aba.chats[LID]["rascunho"], ["rascunho do Josemar"], "rascunho nunca e substituido nem apagado")
+        self.assertEqual((aba.acoes["teclado"], aba.acoes["limpar"]), (0, 0))
+        self.assertEqual([m["body"] for m in self.saidas(aba, LID)], ["CORPO_SINTETICO linha 1\n*negrito* linha 2"])
 
     def test_troca_de_chat_depois_de_digitar(self):
         aba = aba_padrao()
@@ -360,13 +433,13 @@ class AntesDoEnterTest(Base):
             a.ativo = "551191111222@c.us"
 
         aba.gancho_pre_enter = troca
+        aba.ganchos["enviar"] = troca
         ok, info = self.enviar(aba, tentativas=1)
-        self.assertEqual(envio.codigo(info), envio.ANTES_ENTER)
-        self.assertIn("conversa mudou antes do Enter", info)
-        self.assertEqual(aba.acoes["enter"], 0)
-        self.assertEqual(aba.chats["551191111222@c.us"]["rascunho"], ["rascunho de outra conversa"], "nunca apaga a caixa de outra conversa")
-        self.assertEqual(aba.chats[LID]["rascunho"], [], "o texto digitado sai da caixa do chat proprio")
-        self.assertEqual(self.saidas(aba, "551191111222@c.us"), [])
+        self.assertEqual(aba.chats["551191111222@c.us"]["rascunho"], ["rascunho de outra conversa"], "nunca mexe na caixa de outra conversa")
+        self.assertEqual(self.saidas(aba, "551191111222@c.us"), [], "nada sai na outra conversa")
+        self.assertEqual(aba.acoes["teclado"], 0)
+        self.assertTrue(ok, info)
+        self.assertEqual(len(self.saidas(aba, LID)), 1)
 
     def test_texto_mudou_antes_do_enter(self):
         aba = aba_padrao()
@@ -375,18 +448,18 @@ class AntesDoEnterTest(Base):
             a.chats[LID]["rascunho"].append("linha que alguem digitou")
 
         aba.gancho_pre_enter = edita
+        aba.ganchos["enviar"] = edita
         ok, info = self.enviar(aba, tentativas=1)
-        self.assertEqual(envio.codigo(info), envio.ANTES_ENTER)
-        self.assertEqual(aba.acoes["enter"], 0)
         self.assertIn("linha que alguem digitou", aba.chats[LID]["rascunho"], "conteudo alheio nao e apagado")
+        self.assertTrue(ok, info)
+        self.assertNotIn("linha que alguem digitou", self.saidas(aba, LID)[0]["body"], "o texto enviado e so o nosso")
 
-    def test_caixa_nao_fica_pronta_repete_sem_enter(self):
+    def test_caixa_de_texto_indisponivel_nao_e_usada(self):
         aba = aba_padrao()
         aba.composer_visivel = False
         ok, info = self.enviar(aba, tentativas=3)
-        self.assertEqual(envio.codigo(info), envio.ANTES_ENTER)
-        self.assertIn("apos 3 tentativa", info)
-        self.assertEqual(aba.acoes["enter"], 0)
+        self.assertTrue(ok, info)
+        self.assertEqual(aba.acoes["teclado"] + aba.acoes["clique_caixa"], 0)
 
 
 class DepoisDoEnterTest(Base):
@@ -404,7 +477,7 @@ class DepoisDoEnterTest(Base):
         ok, info = self.enviar(aba)
         self.assertFalse(ok)
         self.assertEqual(envio.codigo(info), envio.INCERTO)
-        self.assertEqual(aba.acoes["enter"], 1)
+        self.assertEqual(aba.disparos(), 1)
 
     def test_c1_enter_sem_efeito_nao_e_sucesso_e_nao_repete(self):
         aba = aba_padrao()
@@ -412,8 +485,8 @@ class DepoisDoEnterTest(Base):
         ok, info = self.enviar(aba, tentativas=3)
         self.assertFalse(ok)
         self.assertEqual(envio.codigo(info), envio.INCERTO)
-        self.assertEqual(aba.acoes["enter"], 1)
-        self.assertEqual(aba.chats[LID]["rascunho"], [], "o texto que sobrou na caixa e retirado")
+        self.assertEqual(aba.disparos(), 1)
+        self.assertEqual(aba.chats[LID]["rascunho"], [], "nada fica na caixa do chat proprio")
 
     def test_c2_excecao_depois_do_enter_nao_duplica(self):
         aba = aba_padrao()
@@ -421,7 +494,7 @@ class DepoisDoEnterTest(Base):
         ok, info = self.enviar(aba, tentativas=3)
         self.assertFalse(ok)
         self.assertEqual(envio.codigo(info), envio.INCERTO)
-        self.assertEqual(aba.acoes["enter"], 1)
+        self.assertEqual(aba.disparos(), 1)
         self.assertEqual(len(self.saidas(aba, LID)), 1)
 
     def test_corpo_com_espacos_ajustados_confirma_e_texto_diferente_nao(self):
@@ -432,7 +505,7 @@ class DepoisDoEnterTest(Base):
         aba2.ajuste_corpo = lambda b: b.replace("linha 2", "linha 3")
         ok, info = self.enviar(aba2, "CORPO_SINTETICO outro relatorio\nlinha 2")
         self.assertEqual(envio.codigo(info), envio.INCERTO)
-        self.assertIn("texto diferente", info)
+        self.assertIn("nao confere com o texto", info)
 
     def test_mensagem_antiga_igual_nao_conta_como_confirmacao(self):
         aba = aba_padrao()
@@ -452,15 +525,18 @@ class DepoisDoEnterTest(Base):
 
 class RetomadaTest(Base):
     def test_reinicio_depois_do_enter_reconcilia_sem_apertar_de_novo(self):
+        """S02-R1: a reconciliacao procura a mensagem com o id registrado ANTES do disparo (nao texto parecido)."""
         texto = "CORPO_SINTETICO da fila"
         aba = aba_padrao()
-        aba.mensagem(LID, texto, ack=2)                       # o processo morreu depois do Enter; a mensagem saiu
+        aba.mensagem(LID, texto, ack=2)                       # o processo morreu depois do disparo; a mensagem saiu
+        msg_id = aba.chats[LID]["msgs"][-1]["id"]
         with envio.chave("outbox:7"):
-            envio.marcar("outbox:7", "enter", hash_texto=envio.hash_texto(texto))
+            envio.marcar("outbox:7", "tentativa", msg=msg_id.rsplit("_", 1)[1], alvo_h=envio.hash_id(LID),
+                         hash_texto=envio.hash_texto(texto))
             ok, info = self.enviar(aba, texto)
         self.assertTrue(ok, info)
         self.assertIn("reconciliado", info)
-        self.assertEqual(aba.acoes["enter"], 0)
+        self.assertEqual(aba.disparos(), 0)
         self.assertEqual(len(self.saidas(aba, LID)), 1)
 
     def test_reinicio_sem_prova_fica_incerto_e_nao_repete(self):
@@ -471,7 +547,7 @@ class RetomadaTest(Base):
             ok, info = self.enviar(aba, texto)
             ok2, info2 = self.enviar(aba, texto)
         self.assertEqual((envio.codigo(info), envio.codigo(info2)), (envio.INCERTO, envio.INCERTO))
-        self.assertEqual(aba.acoes["enter"] + aba.acoes["digitar"], 0)
+        self.assertEqual(aba.escritas(), 0)
 
     def test_fila_retomada_apos_reinicio_entre_tentativa_e_registro(self):
         """Processo morreu depois do Enter do item da fila e antes de marcar o item: a drenagem seguinte reconcilia."""
@@ -481,12 +557,13 @@ class RetomadaTest(Base):
         texto_fila = f"📬 *Reenvio* (a mensagem das {str(row['criado_em'])[11:16]} nao tinha saido na hora)\n\nCORPO_SINTETICO relatorio"
         aba = aba_padrao()
         aba.mensagem(LID, texto_fila, ack=1)
-        envio.marcar(f"outbox:{oid}", "enter", hash_texto=envio.hash_texto(texto_fila))
+        envio.marcar(f"outbox:{oid}", "tentativa", msg=aba.chats[LID]["msgs"][-1]["id"].rsplit("_", 1)[1],
+                     alvo_h=envio.hash_id(LID), hash_texto=envio.hash_texto(texto_fila))
         with mock.patch.object(rr, "sync_playwright", playwright_falso(PaginaFalsa(aba))), mock.patch("builtins.print"):
             res = outbox.drenar(con, rr.enviar_whatsapp)
         self.assertTrue(res[0][1], res)
         self.assertEqual(con.execute("SELECT desfecho FROM outbox WHERE id=?", (oid,)).fetchone()[0], "enviado")
-        self.assertEqual(aba.acoes["enter"], 0)
+        self.assertEqual(aba.disparos(), 0)
         con.close()
 
     def test_incerto_sai_da_fila_e_nao_e_reenviado(self):
@@ -504,7 +581,7 @@ class RetomadaTest(Base):
         itens = con.execute("SELECT desfecho FROM outbox").fetchall()
         con.close()
         self.assertEqual([r[0] for r in itens], [envio.DESFECHO_INCERTO])
-        self.assertEqual(aba.acoes["enter"], 1, "um Enter no total: nem o laco nem a fila repetiram")
+        self.assertEqual(aba.disparos(), 1, "um disparo no total: nem o laco nem a fila repetiram")
 
     def test_mesma_chave_confirmada_nao_reenvia(self):
         aba = aba_padrao()
@@ -513,7 +590,7 @@ class RetomadaTest(Base):
             ok, info = self.enviar(aba)
         self.assertTrue(ok)
         self.assertIn("ja confirmado", info)
-        self.assertEqual(aba.acoes["enter"], 1)
+        self.assertEqual(aba.disparos(), 1)
 
 
 class ContratoTest(Base):

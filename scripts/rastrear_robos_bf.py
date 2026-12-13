@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -812,67 +814,100 @@ def montar_mensagem(
     return "\n".join(linhas)
 
 
-# ============================================================================ envio seguro ao chat proprio (S02)
+# ============================================================================ envio seguro ao chat proprio (S02 / S02-R1)
 # Regras (radar/envio.py tem o contrato completo):
-# - destino pela IDENTIDADE: a conta logada tem de ser a conta esperada (config privada) e a conversa aberta tem de ter o id
-#   da propria conta (telefone@c.us ou lid). Titulo exibido, fim do numero e texto parecido nunca escolhem a conversa;
-# - a caixa de busca nao e tocada; rascunho preexistente no chat proprio nao e apagado (o envio desiste antes de digitar);
-# - sucesso so com mensagem NOVA de saida, com o mesmo texto, no chat certo, aceita pelo servico (ack >= 1);
-# - antes do Enter grava 'enter' no diario; depois do Enter qualquer duvida vira [incerto] e nada repete sozinho;
-# - os motivos nunca levam telefone, titulo, nome ou trecho da mensagem.
+# - destino pela IDENTIDADE: a conta logada tem de ser a conta esperada (config privada) e o chat tem de ter o id da propria
+#   conta (telefone@c.us ou lid). Titulo exibido, fim do numero e texto parecido nunca escolhem a conversa;
+# - S02-R1: o envio e um disparo da wa-js amarrado ao id exato do chat (`sendTextMessage(id, texto, {createChat: false,
+#   messageId})`), o mesmo metodo do zapd do skills-pessoais. Nao ha teclado, foco, caixa de texto, selecao nem limpeza:
+#   trocar de conversa, rascunho alheio ou edicao na caixa nao mudam o destino nem o conteudo. A busca nao e tocada;
+# - a conferencia (conta, id do chat dentro da identidade, chat existente, id da mensagem) roda na pagina, no mesmo trecho
+#   sem `await` que dispara: nada na pagina intercala entre conferir e disparar;
+# - antes do disparo o diario grava `tentativa` com o sufixo aleatorio do id da mensagem, o hash do destino e o hash do
+#   texto; sucesso so com ESSA mensagem, no chat certo, com o texto certo, aceita pelo servico (ack >= 1);
+# - depois do disparo qualquer duvida vira [incerto] e nada repete; nova chamada com a mesma chave so le o canal;
+# - posse da aba obrigatoria (auxiliar ausente, recusa, tempo esgotado ou retorno invalido = nao toca na aba) e liberada
+#   so por quem a pegou; erro ao liberar nunca muda o resultado da entrega;
+# - os motivos nunca levam telefone, lid, titulo, nome, trecho da mensagem nem a saida do auxiliar de posse.
 WAJS_PATH = Path(r"C:\projetos\skills-pessoais\sec-relatorio-whatsapp\vendor\wppconnect-wa.js")
-COMPOSER = '#main footer div[contenteditable="true"]'
 ESPERA_CONFIRMACAO_S = 20.0
+ESPERA_POSSE_S = 300.0
+TIMEOUT_ZAP_VIVO_S = 90.0
+FOLGA_MINIMA_S = 5.0          # com menos que isso de prazo, nem comeca (nada e disparado)
 ACK_NOME = {-1: "erro no servico", 0: "pendente no aparelho", 1: "aceito pelo servico", 2: "entregue", 3: "lido", 4: "reproduzido"}
+_RECUSA_PONTE = {"conta": (envio.DESTINO_AMBIGUO, "conta logada mudou antes do disparo"),
+                 "fora_da_identidade": (envio.DESTINO_AMBIGUO, "destino fora da identidade da conta"),
+                 "chat_ausente": (envio.DESTINO_AUSENTE, "chat proprio sumiu antes do disparo"),
+                 "id_invalido": (envio.ANTES_ENTER, "id da mensagem nao corresponde ao chat proprio"),
+                 "id_ja_usado": (envio.ANTES_ENTER, "id da mensagem ja existe no chat"),
+                 "nao_pronta": (envio.SESSAO, "wa-js deixou de estar pronta antes do disparo")}
 
 JS_PORTA = r"""async (a) => {
   const W = window.WPP;
-  const ser = x => !x ? null : (typeof x === 'string' ? x : (x._serialized || null));
-  const pronto = !!(W && W.isReady && W.conn && W.conn.isMainReady && W.conn.isMainReady());
+  const ser = x => !x ? null : (typeof x === 'string' ? x : (x._serialized || (typeof x.toString === 'function' ? String(x.toString()) : null)));
+  const pronto = () => !!(W && W.isReady && W.conn && W.conn.isMainReady && W.conn.isMainReady());
+  const conta = () => ser(W.conn.getMyUserId && W.conn.getMyUserId());
+  const lid = () => ser(W.conn.getMyUserLid && W.conn.getMyUserLid());
+  const digitos = w => { w = String(w || ''); return w.endsWith('@c.us') ? w.split('@')[0].split(':')[0].replace(/\D/g, '') : ''; };
+  const proprios = () => { const d = digitos(conta()); const l = String(lid() || '');
+                           return [d ? d + '@c.us' : null, l.endsWith('@lid') ? l : null].filter(Boolean); };
   if (a.op === 'estado') {
-    if (!pronto) return {pronto: false};
-    let ativo = null;
-    try { const c = W.chat.getActiveChat(); ativo = c ? ser(c.id) : null; } catch (e) {}
-    return {pronto: true, autenticado: !!(W.conn.isAuthenticated && W.conn.isAuthenticated()),
-            conta: ser(W.conn.getMyUserId && W.conn.getMyUserId()),
-            lid: ser(W.conn.getMyUserLid && W.conn.getMyUserLid()), ativo};
+    if (!pronto()) return {pronto: false};
+    return {pronto: true, autenticado: !!(W.conn.isAuthenticated && W.conn.isAuthenticated()), conta: conta(), lid: lid()};
   }
-  if (!pronto) throw new Error('wa-js nao pronta');
+  if (a.op === 'enviar') {
+    // Conferencia e disparo no mesmo trecho sincrono (sem await entre eles): nada na pagina roda no meio.
+    if (!pronto()) return {enviado: false, motivo: 'nao_pronta'};
+    if (!a.conta || digitos(conta()) !== a.conta) return {enviado: false, motivo: 'conta'};
+    if (!proprios().includes(a.id)) return {enviado: false, motivo: 'fora_da_identidade'};
+    if (!W.whatsapp.ChatStore.get(a.id)) return {enviado: false, motivo: 'chat_ausente'};
+    if (typeof a.msg_id !== 'string' || !a.msg_id.startsWith('true_' + a.id + '_')) return {enviado: false, motivo: 'id_invalido'};
+    if (W.whatsapp.MsgStore.get(a.msg_id)) return {enviado: false, motivo: 'id_ja_usado'};
+    const disparo = W.chat.sendTextMessage(a.id, a.texto, {createChat: false, messageId: a.msg_id, waitForAck: false});
+    await disparo;  // erro daqui em diante: o envio pode ter saido (o Python trata como incerto)
+    return {enviado: true};
+  }
+  if (!pronto()) throw new Error('wa-js nao pronta');
   if (a.op === 'chats') {
     return W.whatsapp.ChatStore.getModelsArray().filter(c => a.ids.includes(ser(c.id))).map(c => ({id: ser(c.id), t: c.t || 0}));
   }
-  if (a.op === 'abrir') { await W.chat.openChatBottom(a.id); const c = W.chat.getActiveChat(); return c ? ser(c.id) : null; }
-  if (a.op === 'mensagens') {
-    const ms = await W.chat.getMessages(a.id, {count: a.n});
-    return (ms || []).map(m => ({id: ser(m.id), fromMe: !!(m.id && m.id.fromMe), t: m.t || 0,
-                                 ack: (m.ack === undefined ? null : m.ack), body: (m.type === 'chat' ? m.body : '') || ''}));
+  if (a.op === 'gerar_id') {
+    if (!proprios().includes(a.id)) return null;
+    return ser(await W.chat.generateMessageID(a.id));
   }
-  if (a.op === 'busca') {
-    const el = document.querySelector('#side input[role="textbox"], #side div[contenteditable="true"]');
-    return el ? String(el.value !== undefined ? el.value : el.innerText || '') : null;
+  if (a.op === 'msg') {
+    let m = W.whatsapp.MsgStore.get(a.id);
+    if (!m && W.chat.getMessageById) { try { m = await W.chat.getMessageById(a.id); } catch (e) { m = null; } }
+    if (!m) return {existe: false};
+    return {existe: true, fromMe: !!(m.id && m.id.fromMe), remote: ser(m.id && m.id.remote),
+            ack: (m.ack === undefined ? null : m.ack), body: (m.type === 'chat' ? m.body : '') || ''};
   }
   throw new Error('operacao desconhecida');
 }"""
 
 
 def garantir_zap_vivo() -> tuple[bool, str]:
-    """Sobe/confere o navegador dedicado. Nunca levanta: tempo esgotado e codigo de saida viram motivo."""
+    """Sobe/confere o navegador dedicado. Nunca levanta: tempo esgotado e codigo de saida viram motivo. Respeita o prazo."""
     if not ZAP_VIVO_JS.exists():
         return True, "zap-vivo ausente nesta maquina; segue para a aba ja aberta"
+    limite = envio.limitar(TIMEOUT_ZAP_VIVO_S)
+    if limite < FOLGA_MINIMA_S:
+        return envio.resultado(envio.TEMPO, "prazo do ciclo esgotado antes do zap-vivo; nada foi enviado")
     try:
-        proc = subprocess.run(["node", str(ZAP_VIVO_JS), "josemardp"], check=False, timeout=90)
+        proc = subprocess.run(["node", str(ZAP_VIVO_JS), "josemardp"], check=False, timeout=limite,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return envio.resultado(envio.TEMPO, "zap-vivo nao respondeu em 90 s; nada foi digitado")
+        return envio.resultado(envio.TEMPO, f"zap-vivo nao respondeu em {limite:.0f} s; nada foi enviado")
     except (OSError, subprocess.SubprocessError) as exc:
-        return envio.resultado(envio.SESSAO, f"zap-vivo nao executou ({type(exc).__name__}); nada foi digitado")
+        return envio.resultado(envio.SESSAO, f"zap-vivo nao executou ({type(exc).__name__}); nada foi enviado")
     if proc.returncode != 0:
-        return envio.resultado(envio.SESSAO, f"zap-vivo devolveu codigo {proc.returncode}; nada foi digitado")
+        return envio.resultado(envio.SESSAO, f"zap-vivo devolveu codigo {proc.returncode}; nada foi enviado")
     return True, "zap-vivo ok"
 
 
 def carregar_destino_config() -> str | None:
     """Telefone da conta esperada (so digitos), da config privada: `conta_esperada` ou, por compatibilidade, `chat_title`
-    quando ele e um telefone. Nao ha mais deteccao pela conta logada: ela precisa BATER com esta, nao substitui-la."""
+    quando ele e um telefone. Nao ha deteccao pela conta logada: ela precisa BATER com esta, nao substitui-la."""
     if CONFIG_PATH.exists():
         try:
             cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -894,7 +929,7 @@ def _digitos_conta(wid: str | None) -> str:
 
 
 class PortaPlaywright:
-    """Operacoes na aba ja aberta do WhatsApp Web. Identidade, conversa e mensagens pela wa-js; digitacao pelo teclado da pagina."""
+    """Operacoes na aba ja aberta do WhatsApp Web, todas pela wa-js. Nao usa teclado, mouse, caixa de texto nem busca."""
 
     def __init__(self, page):
         self.pg = page
@@ -911,11 +946,12 @@ class PortaPlaywright:
             finally:
                 cdp.detach()
         limite = time.monotonic() + espera_s
-        while time.monotonic() < limite:
+        while True:
             if (self.estado() or {}).get("pronto"):
                 return True
+            if time.monotonic() >= limite:
+                return False
             time.sleep(0.5)
-        return False
 
     def _js(self, op: str, **kw):
         return self.pg.evaluate(JS_PORTA, {"op": op, **kw})
@@ -926,47 +962,14 @@ class PortaPlaywright:
     def chats_proprios(self, ids: list[str]) -> list[dict]:
         return self._js("chats", ids=list(ids)) or []
 
-    def abrir(self, chat_id: str) -> str | None:
-        return self._js("abrir", id=chat_id)
+    def gerar_id(self, chat_id: str) -> str | None:
+        return self._js("gerar_id", id=chat_id)
 
-    def mensagens(self, chat_id: str, n: int = 30) -> list[dict]:
-        return self._js("mensagens", id=chat_id, n=n) or []
+    def enviar(self, chat_id: str, texto: str, msg_id: str, conta: str) -> dict:
+        return self._js("enviar", id=chat_id, texto=texto, msg_id=msg_id, conta=conta) or {}
 
-    def busca(self) -> str | None:
-        return self._js("busca")
-
-    def composer_pronto(self, timeout_ms: int = 20000) -> bool:
-        try:
-            self.pg.wait_for_selector(COMPOSER, state="visible", timeout=timeout_ms)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-
-    def composer_linhas(self) -> list[str]:
-        return [t for t in self.pg.locator(COMPOSER).first.locator("p, div[dir]").all_inner_texts() if t.strip()]
-
-    def digitar(self, linhas: list[str]) -> None:
-        self.pg.locator(COMPOSER).first.click()
-        for i, linha in enumerate(linhas):
-            if linha:
-                self.pg.keyboard.insert_text(linha)
-            if i < len(linhas) - 1:
-                self.pg.keyboard.press("Shift+Enter")
-            if i % 8 == 7:
-                self.pg.wait_for_timeout(150)  # respiro: o WhatsApp perdia linhas quando a aba estava lenta
-        time.sleep(0.8)
-
-    def limpar_composer(self) -> None:
-        self.pg.locator(COMPOSER).first.click()
-        self.pg.keyboard.press("Control+A")
-        self.pg.keyboard.press("Backspace")
-
-    def enter(self) -> None:
-        self.pg.keyboard.press("Enter")
-
-
-def _norm_linhas(linhas: list[str]) -> list[str]:
-    return [linha.replace("*", "").strip() for linha in linhas if linha.strip()]
+    def msg(self, msg_id: str) -> dict:
+        return self._js("msg", id=msg_id) or {}
 
 
 def _ids_proprios(st: dict) -> list[str]:
@@ -980,232 +983,241 @@ def _ids_proprios(st: dict) -> list[str]:
     return ids
 
 
-def _desfazer_digitacao(porta, alvo: str, ids: list[str], linhas: list[str]) -> str:
-    """Tira da caixa o texto que ESTE envio digitou (a caixa estava vazia antes). Reabre o chat proprio se outra conversa
-    tiver sido aberta no meio, e so apaga se a caixa tiver exatamente o nosso texto."""
-    try:
-        if (porta.estado() or {}).get("ativo") not in ids:
-            if porta.abrir(alvo) not in ids:
-                return "texto digitado pode ter ficado como rascunho no chat proprio"
-        if _norm_linhas(porta.composer_linhas()) == _norm_linhas(linhas):
-            porta.limpar_composer()
-            return "texto digitado retirado da caixa"
-        return "caixa com conteudo diferente do digitado; nada apagado"
-    except Exception:  # noqa: BLE001
-        return "nao foi possivel conferir a caixa depois da falha"
+def _sufixo(msg_id: str, alvo: str) -> str | None:
+    pre = f"true_{alvo}_"
+    s = str(msg_id or "")
+    suf = s[len(pre):] if s.startswith(pre) else ""
+    return suf if re.fullmatch(r"[A-Za-z0-9]{6,64}", suf) else None
 
 
-def _conferir_saida(porta, chat_ids: list[str], h: str, antes: set[str] | None, desde_epoch: float) -> tuple[str, int | None]:
-    """Procura mensagem de saida com o mesmo texto. Devolve ('confirmada'|'pendente'|'diferente'|'nada', ack)."""
-    melhor, ack_melhor, diferente = "nada", None, False
-    for cid in chat_ids:
-        for m in porta.mensagens(cid, 30):
-            if not m.get("fromMe"):
-                continue
-            if (m.get("id") in antes) if antes is not None else float(m.get("t") or 0) < desde_epoch:
-                continue  # com a lista anterior ao Enter, 'nova' e id novo; sem ela (reconciliacao), vale o horario
-            if envio.hash_texto(m.get("body") or "") != h:
-                diferente = True
-                continue
-            ack = m.get("ack")
-            if isinstance(ack, int) and ack >= 1:
-                return "confirmada", ack
-            melhor, ack_melhor = "pendente", ack
-    if melhor == "nada" and diferente:
+def _avaliar(m: dict, alvo: str, h: str) -> tuple[str, int | None]:
+    """A mensagem com o id desta tentativa: ('confirmada'|'pendente'|'diferente'|'nada', ack)."""
+    if not m or not m.get("existe"):
+        return "nada", None
+    if not m.get("fromMe") or m.get("remote") != alvo or envio.hash_texto(m.get("body") or "") != h:
         return "diferente", None
-    return melhor, ack_melhor
+    ack = m.get("ack")
+    if isinstance(ack, int) and not isinstance(ack, bool) and ack >= 1:
+        return "confirmada", ack
+    return "pendente", ack
+
+
+def _reconciliar(porta, chave_envio: str, ant: dict, ids: list[str]) -> tuple[str, str]:
+    """Le o canal para uma tentativa sem desfecho. Nunca dispara. Devolve ('confirmado'|'incerto', motivo)."""
+    ref = {k: ant.get(k) for k in envio.REF_CAMPOS}
+    alvo = next((cid for cid in ids if envio.hash_id(cid) == ant.get("alvo_h")), None)
+    if not ant.get("msg") or not alvo or not ant.get("hash_texto"):
+        envio.marcar(chave_envio, "incerto", motivo="sem referencia verificavel da mensagem", **ref)
+        return "incerto", "tentativa anterior sem referencia verificavel; nada reenviado"
+    achado, ack = _avaliar(porta.msg(f"true_{alvo}_{ant['msg']}"), alvo, ant["hash_texto"])
+    if achado == "confirmada":
+        envio.marcar(chave_envio, "confirmado", via="reconciliacao", ack=ack, **ref)
+        return "confirmado", f"reconciliado: a mensagem desta tentativa esta no chat proprio ({ACK_NOME.get(ack, ack)}); nada reenviado"
+    envio.marcar(chave_envio, "incerto", motivo=f"reconciliacao: {achado}", **ref)
+    return "incerto", f"tentativa anterior sem confirmacao (leitura: {achado}); nada reenviado"
 
 
 def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: str,
                      espera_confirmacao_s: float | None = None) -> tuple[bool, str, bool]:
     """Uma tentativa completa. Devolve (ok, info, pode_repetir). Nunca levanta."""
     espera_confirmacao_s = ESPERA_CONFIRMACAO_S if espera_confirmacao_s is None else espera_confirmacao_s
-    linhas = mensagem.rstrip("\n").split("\n")
     h = envio.hash_texto(mensagem)
-    apertou = digitou = False
-    alvo, ids = None, []
+    registrou = False
+    ref: dict = {}
     try:
         if not esperado:
-            return (*envio.resultado(envio.DESTINO_AUSENTE, "conta esperada nao configurada; nada foi digitado"), False)
+            return (*envio.resultado(envio.DESTINO_AUSENTE, "conta esperada nao configurada; nada foi enviado"), False)
         st = porta.estado()
         if not st.get("pronto") or not st.get("autenticado", True):
-            return (*envio.resultado(envio.SESSAO, "WhatsApp Web sem sessao pronta; nada foi digitado"), True)
+            return (*envio.resultado(envio.SESSAO, "WhatsApp Web sem sessao pronta; nada foi enviado"), True)
         if _digitos_conta(st.get("conta")) != esperado:
-            return (*envio.resultado(envio.DESTINO_AMBIGUO, "conta logada difere da conta esperada; nada foi digitado"), False)
+            return (*envio.resultado(envio.DESTINO_AMBIGUO, "conta logada difere da conta esperada; nada foi enviado"), False)
         ids = _ids_proprios(st)
 
-        # Tentativa anterior com a mesma chave: nunca apertar Enter de novo; so reconciliar lendo o chat.
-        ant = envio.ultimo(chave_envio)
-        if ant and ant.get("estado") in ("confirmado", "reconciliado"):
-            return (*envio.resultado(envio.CONFIRMADO, "ja confirmado antes com esta chave; nada reenviado"), False)
-        if ant and ant.get("estado") in ("enter", "incerto", "ilegivel"):
-            try:
-                desde = dt.datetime.strptime(str(ant.get("ts")), "%Y-%m-%d %H:%M:%S").timestamp() - 120
-            except ValueError:
-                desde = 0.0
-            achado, ack = _conferir_saida(porta, ids, str(ant.get("hash_texto") or ""), None, desde)
-            if achado == "confirmada":
-                envio.marcar(chave_envio, "reconciliado", ack=ack)
-                return (*envio.resultado(envio.CONFIRMADO, f"reconciliado: a mensagem ja estava no chat proprio ({ACK_NOME.get(ack, ack)}); nada reenviado"), False)
-            envio.marcar(chave_envio, "incerto", motivo="reconciliacao sem prova")
-            return (*envio.resultado(envio.INCERTO, "tentativa anterior com Enter sem confirmacao; nao repito sem reconciliar"), False)
+        # Tentativa anterior com a mesma chave: nunca disparar de novo sem desfecho; so ler o canal.
+        try:
+            ant = envio.situacao(chave_envio)
+        except envio.DiarioIlegivel:
+            return (*envio.resultado(envio.ANTES_ENTER, "diario de envio ilegivel; nada enviado ate conferir"), False)
+        if ant and ant.get("estado") in envio.PENDENTE:
+            res, motivo = _reconciliar(porta, chave_envio, ant, ids)
+            if res != "confirmado":
+                return (*envio.resultado(envio.INCERTO, motivo), False)
+            if ant.get("hash_texto") == h:
+                return (*envio.resultado(envio.CONFIRMADO, motivo), False)
+            # a tentativa anterior foi confirmada, mas com outro conteudo: este e um envio novo
+        elif ant and ant.get("estado") in envio.CONFIRMADOS and ant.get("hash_texto") == h:
+            return (*envio.resultado(envio.CONFIRMADO, "ja confirmado antes com esta chave e este texto; nada reenviado"), False)
 
         candidatos = porta.chats_proprios(ids)
         if not candidatos:
-            return (*envio.resultado(envio.DESTINO_AUSENTE, "chat proprio nao encontrado pela identidade da conta; nada foi digitado"), False)
+            return (*envio.resultado(envio.DESTINO_AUSENTE, "chat proprio nao encontrado pela identidade da conta; nada foi enviado"), False)
         alvo = max(candidatos, key=lambda c: c.get("t") or 0)["id"]
         if alvo not in ids:
-            return (*envio.resultado(envio.DESTINO_AMBIGUO, "candidato fora da identidade da conta; nada foi digitado"), False)
-        if porta.abrir(alvo) not in ids or (porta.estado() or {}).get("ativo") not in ids:
-            return (*envio.resultado(envio.DESTINO_AMBIGUO, "a conversa aberta nao e o chat proprio; nada foi digitado"), False)
-        if not porta.composer_pronto(20000):
-            return (*envio.resultado(envio.ANTES_ENTER, "caixa de mensagem nao ficou pronta em 20 s"), True)
-        if porta.composer_linhas():
-            return (*envio.resultado(envio.ANTES_ENTER, "rascunho preexistente no chat proprio; preservado, nada foi digitado"), False)
-
-        antes = {m.get("id") for m in porta.mensagens(alvo, 30)}
-        digitou = True
-        porta.digitar(linhas)
-        if _norm_linhas(porta.composer_linhas()) != _norm_linhas(linhas):
-            return (*envio.resultado(envio.ANTES_ENTER, "texto digitado divergiu do esperado; " + _desfazer_digitacao(porta, alvo, ids, linhas)), True)
-
-        # Conferencia imediatamente antes do Enter: conta, conversa e texto.
-        st2 = porta.estado() or {}
-        if _digitos_conta(st2.get("conta")) != esperado or st2.get("ativo") != alvo:
-            return (*envio.resultado(envio.ANTES_ENTER, "conta ou conversa mudou antes do Enter; " + _desfazer_digitacao(porta, alvo, ids, linhas)), True)
-        if _norm_linhas(porta.composer_linhas()) != _norm_linhas(linhas):
-            return (*envio.resultado(envio.ANTES_ENTER, "texto mudou antes do Enter; " + _desfazer_digitacao(porta, alvo, ids, linhas)), True)
+            return (*envio.resultado(envio.DESTINO_AMBIGUO, "candidato fora da identidade da conta; nada foi enviado"), False)
+        msg_id = porta.gerar_id(alvo)
+        suf = _sufixo(msg_id, alvo)
+        if not suf:
+            return (*envio.resultado(envio.ANTES_ENTER, "id de mensagem invalido para o chat proprio; nada foi enviado"), True)
+        ref = {"msg": suf, "alvo_h": envio.hash_id(alvo), "hash_texto": h}
         try:
-            envio.marcar(chave_envio, "enter", hash_texto=h)
+            envio.marcar(chave_envio, "tentativa", **ref)
         except OSError:
-            return (*envio.resultado(envio.ANTES_ENTER, "diario de envio indisponivel; " + _desfazer_digitacao(porta, alvo, ids, linhas)), False)
+            return (*envio.resultado(envio.ANTES_ENTER, "diario de envio indisponivel; nada foi enviado"), False)
+        registrou = True
 
-        apertou = True
-        porta.enter()
+        r = porta.enviar(alvo, mensagem, msg_id, esperado)
+        if not r.get("enviado"):
+            cod, motivo = _RECUSA_PONTE.get(str(r.get("motivo")), (envio.ANTES_ENTER, "envio recusado pela conferencia da pagina"))
+            envio.marcar(chave_envio, "abortado", motivo=str(r.get("motivo"))[:40], **ref)
+            return (*envio.resultado(cod, motivo + "; nada foi enviado"), cod in (envio.SESSAO,))
 
         limite = time.monotonic() + espera_confirmacao_s
         achado, ack = "nada", None
         while True:
-            time.sleep(1.0)
-            achado, ack = _conferir_saida(porta, [alvo], h, antes, 0.0)
+            achado, ack = _avaliar(porta.msg(msg_id), alvo, h)
             if achado == "confirmada" or time.monotonic() >= limite:
                 break
+            time.sleep(1.0)
         if achado == "confirmada":
-            envio.marcar(chave_envio, "confirmado", ack=ack)
-            return (*envio.resultado(envio.CONFIRMADO, f"mensagem nova no chat proprio ({ACK_NOME.get(ack, ack)})"), False)
-        if achado == "pendente":
-            motivo = f"mensagem registrada no chat, sem aceite do servico ({ACK_NOME.get(ack, ack)})"
-        elif achado == "diferente":
-            motivo = "apareceu mensagem nova com texto diferente do esperado"
-        else:
-            sobrou = _norm_linhas(porta.composer_linhas()) == _norm_linhas(linhas)
-            motivo = "Enter sem efeito visivel" + ("; " + _desfazer_digitacao(porta, alvo, ids, linhas) if sobrou else "")
-        envio.marcar(chave_envio, "incerto", motivo=motivo[:80])
+            envio.marcar(chave_envio, "confirmado", ack=ack, **ref)
+            return (*envio.resultado(envio.CONFIRMADO, f"mensagem desta tentativa no chat proprio ({ACK_NOME.get(ack, ack)})"), False)
+        motivo = {"pendente": f"mensagem registrada no chat, sem aceite do servico ({ACK_NOME.get(ack, ack)})",
+                  "diferente": "a mensagem desta tentativa nao confere com o texto ou o destino",
+                  "nada": "disparo sem mensagem visivel no chat"}[achado]
+        envio.marcar(chave_envio, "incerto", motivo=achado, **ref)
         return (*envio.resultado(envio.INCERTO, motivo + "; nao repito sem reconciliar"), False)
     except Exception as exc:  # noqa: BLE001
         nome = type(exc).__name__
-        if apertou:
+        if registrou:
             try:
-                envio.marcar(chave_envio, "incerto", motivo=f"excecao {nome}")
+                envio.marcar(chave_envio, "incerto", motivo=f"excecao {nome}", **ref)
             except OSError:
-                pass
-            return (*envio.resultado(envio.INCERTO, f"excecao depois do Enter ({nome}); nao repito sem reconciliar"), False)
-        desfeito = _desfazer_digitacao(porta, alvo, ids, linhas) if digitou else "nada foi digitado"
+                pass  # a tentativa ja esta registrada como pendente
+            return (*envio.resultado(envio.INCERTO, f"excecao depois do registro do disparo ({nome}); nao repito sem reconciliar"), False)
         cod = envio.TEMPO if "timeout" in nome.lower() else envio.SESSAO
-        return (*envio.resultado(cod, f"excecao antes do Enter ({nome}); {desfeito}"), True)
+        return (*envio.resultado(cod, f"excecao antes do disparo ({nome}); nada foi enviado"), True)
+
+
+def _conectar_porta(p):
+    br = p.chromium.connect_over_cdp(CDP_URL)
+    pg = next((x for c in br.contexts for x in c.pages if "web.whatsapp.com" in x.url), None)
+    return PortaPlaywright(pg) if pg is not None else None
 
 
 def _enviar_uma_vez(mensagem: str, chave_envio: str) -> tuple[bool, str, bool]:
     """Uma tentativa pela aba ja aberta na porta 9230 (nunca abre outra aba)."""
-    inicio = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    inicio = envio.marca_tempo()
     try:
         with sync_playwright() as p:
-            br = p.chromium.connect_over_cdp(CDP_URL)
-            pg = next((x for c in br.contexts for x in c.pages if "web.whatsapp.com" in x.url), None)
-            if pg is None:
-                return (*envio.resultado(envio.SESSAO, "aba do WhatsApp Web nao encontrada na porta 9230; nada foi digitado"), True)
-            porta = PortaPlaywright(pg)
-            if not porta.preparar():
-                return (*envio.resultado(envio.SESSAO, "wa-js indisponivel: identidade nao verificavel; nada foi digitado"), True)
-            return _enviar_na_porta(porta, carregar_destino_config(), mensagem, chave_envio)
-    except Exception as exc:  # noqa: BLE001 - CDP caido, aba recarregando etc. (_enviar_na_porta ja trata o que vem depois do Enter)
+            porta = _conectar_porta(p)
+            if porta is None:
+                return (*envio.resultado(envio.SESSAO, "aba do WhatsApp Web nao encontrada na porta 9230; nada foi enviado"), True)
+            if not porta.preparar(espera_s=envio.limitar(20.0)):
+                return (*envio.resultado(envio.SESSAO, "wa-js indisponivel: identidade nao verificavel; nada foi enviado"), True)
+            return _enviar_na_porta(porta, carregar_destino_config(), mensagem, chave_envio, envio.limitar(ESPERA_CONFIRMACAO_S))
+    except Exception as exc:  # noqa: BLE001 - CDP caido, aba recarregando etc.
         nome = type(exc).__name__
-        if envio.houve_enter_desde(chave_envio, inicio):
-            return (*envio.resultado(envio.INCERTO, f"excecao na conexao ({nome}) com Enter registrado"), False)
-        return (*envio.resultado(envio.TEMPO if "timeout" in nome.lower() else envio.SESSAO, f"falha na conexao com a aba ({nome}); nada foi digitado"), True)
+        st = envio.estado_desde(chave_envio, inicio)
+        if st == "confirmado":
+            return (*envio.resultado(envio.CONFIRMADO, f"confirmado no diario; erro na conexao depois ({nome}) ignorado"), False)
+        if st == "pendente":
+            return (*envio.resultado(envio.INCERTO, f"excecao na conexao ({nome}) com disparo registrado"), False)
+        return (*envio.resultado(envio.TEMPO if "timeout" in nome.lower() else envio.SESSAO, f"falha na conexao com a aba ({nome}); nada foi enviado"), True)
 
 
-def _adquirir_posse_zap(quem: str, espera_max_s: int = 300, intervalo_s: float = 5.0) -> tuple[bool, str]:
-    """Adquire a posse compartilhada da aba do WhatsApp (zap-posse.py) antes de digitar ou trocar conversa."""
+def _posse_quem() -> str:
+    """Identifica ESTA execucao: outra execucao da Central nunca passa por dona da posse nem a solta."""
+    return f"central-compras: envio whatsapp [{os.getpid()}-{secrets.token_hex(4)}]"
+
+
+def _adquirir_posse_zap(quem: str, espera_max_s: float = ESPERA_POSSE_S, intervalo_s: float = 5.0) -> tuple[bool, str]:
+    """Adquire a posse compartilhada da aba (zap-posse.py). So devolve True com resposta valida do auxiliar para ESTA
+    execucao. Ausencia, recusa, tempo esgotado e retorno invalido devolvem False. O motivo nunca traz a saida do auxiliar."""
     if not ZAP_POSSE_PY.exists():
-        return True, "sem zap-posse.py"
-    prazo = time.monotonic() + max(0, espera_max_s)
-    ultimo_msg = ""
+        return False, "auxiliar de posse ausente; nada feito na aba"
+    prazo = time.monotonic() + max(0.0, espera_max_s)
     while True:
         try:
             proc = subprocess.run(
                 [sys.executable, str(ZAP_POSSE_PY), "pegar", "josemardp", "--quem", quem],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
+                capture_output=True, text=True, check=False, timeout=15,
             )
+        except subprocess.TimeoutExpired:
+            return False, "auxiliar de posse nao respondeu em 15 s"
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"erro ao adquirir posse do WhatsApp ({type(exc).__name__})"
-        saida = (proc.stdout or proc.stderr or "").strip()
+            return False, f"auxiliar de posse nao executou ({type(exc).__name__})"
+        saida = (proc.stdout or "").strip()
         if proc.returncode == 0:
-            return True, saida or "posse adquirida"
+            if saida.startswith("ok: posse") and quem in saida:
+                return True, "posse adquirida"
+            return False, "retorno invalido do auxiliar de posse"
         if proc.returncode != 2:
-            return False, f"erro ao adquirir posse do WhatsApp (codigo {proc.returncode}): {saida[:120]}"
-        ultimo_msg = saida or "WhatsApp ocupado por outra sessao"
+            return False, f"auxiliar de posse devolveu codigo {proc.returncode}"
         restante = prazo - time.monotonic()
         if restante <= 0:
-            return False, ultimo_msg[:160]
+            return False, "aba com outra sessao (espera esgotada)"
         time.sleep(min(intervalo_s, restante))
 
 
 def _soltar_posse_zap(quem: str) -> None:
-    """Libera a posse da aba do WhatsApp ao concluir ou falhar o envio."""
+    """Libera a posse que ESTA execucao adquiriu (o auxiliar recusa soltar posse de outro `quem`)."""
     if not ZAP_POSSE_PY.exists():
         return
     try:
         subprocess.run(
             [sys.executable, str(ZAP_POSSE_PY), "soltar", "josemardp", "--quem", quem],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
+            capture_output=True, text=True, check=False, timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
         pass
 
 
+def _aviso_limpeza(onde: str, exc: Exception) -> None:
+    print(f"[ZAP] aviso: erro ao liberar {onde} ({type(exc).__name__}); o resultado da entrega nao muda", file=sys.stderr)
+
+
 def enviar_whatsapp(mensagem: str, tentativas: int = 3) -> tuple[bool, str]:
     """Envia ao chat proprio. Devolve sempre (ok, info) com codigo de radar/envio.py; nunca levanta.
-    Trava de envio e posse da aba sao liberadas em toda saida."""
-    quem = "central-compras: envio whatsapp"
+    Trava de envio e posse da aba sao liberadas em toda saida; erro de limpeza nao muda o resultado."""
+    quem = _posse_quem()
     chave_envio = envio.chave_atual(mensagem)
-    inicio = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    inicio = envio.marca_tempo()
+    final: tuple[bool, str] | None = None
+    resta = envio.restante()
+    if resta is not None and resta < FOLGA_MINIMA_S:
+        return envio.resultado(envio.TEMPO, "prazo do ciclo esgotado; nada foi enviado")
     try:
-        # Um envio por vez na aba compartilhada: relatorio e alerta urgente nao podem digitar ao mesmo tempo.
-        with trava.aguardar("whatsapp-envio", espera_max_s=300):
-            ok_posse, motivo_posse = _adquirir_posse_zap(quem)
+        # Um envio por vez na aba compartilhada: relatorio e alerta urgente nao podem disparar ao mesmo tempo.
+        with trava.aguardar("whatsapp-envio", espera_max_s=envio.limitar(ESPERA_POSSE_S)):
+            ok_posse, motivo_posse = _adquirir_posse_zap(quem, espera_max_s=envio.limitar(ESPERA_POSSE_S))
             if not ok_posse:
-                return envio.resultado(envio.POSSE, f"posse da aba indisponivel: {motivo_posse}")
+                final = envio.resultado(envio.POSSE, f"posse da aba indisponivel: {motivo_posse}")
+                return final
             try:
-                return _enviar_com_retentativas(mensagem, tentativas, chave_envio)
+                final = _enviar_com_retentativas(mensagem, tentativas, chave_envio)
             finally:
-                _soltar_posse_zap(quem)
+                try:
+                    _soltar_posse_zap(quem)
+                except Exception as exc:  # noqa: BLE001
+                    _aviso_limpeza("a posse da aba", exc)
+            return final
     except trava.TravaOcupada:
-        return envio.resultado(envio.POSSE, "WhatsApp ocupado por outro envio ha mais de 5 min")
+        return envio.resultado(envio.POSSE, "WhatsApp ocupado por outro envio alem do prazo de espera")
     except Exception as exc:  # noqa: BLE001 - o canal nunca derruba quem chamou
-        if envio.houve_enter_desde(chave_envio, inicio):
-            return envio.resultado(envio.INCERTO, f"erro inesperado ({type(exc).__name__}) depois do Enter")
-        return envio.resultado(envio.ANTES_ENTER, f"erro inesperado ({type(exc).__name__}) antes do Enter")
+        if final is not None:
+            _aviso_limpeza("a trava de envio", exc)
+            return final
+        st = envio.estado_desde(chave_envio, inicio)
+        if st == "confirmado":
+            return envio.resultado(envio.CONFIRMADO, f"confirmado no diario; erro inesperado depois ({type(exc).__name__}) ignorado")
+        if st == "pendente":
+            return envio.resultado(envio.INCERTO, f"erro inesperado ({type(exc).__name__}) depois do disparo registrado")
+        return envio.resultado(envio.ANTES_ENTER, f"erro inesperado ({type(exc).__name__}) antes do disparo")
 
 
 def _enviar_com_retentativas(mensagem: str, tentativas: int, chave_envio: str | None = None) -> tuple[bool, str]:
-    """Repete so o que falhou comprovadamente antes do Enter e pode melhorar sozinho (sessao, tempo, caixa lenta)."""
+    """Repete so o que falhou comprovadamente antes do disparo e pode melhorar sozinho (sessao, tempo), dentro do prazo."""
     chave_envio = chave_envio or envio.chave_atual(mensagem)
     ok_vivo, info_vivo = garantir_zap_vivo()
     if not ok_vivo:
@@ -1213,6 +1225,10 @@ def _enviar_com_retentativas(mensagem: str, tentativas: int, chave_envio: str | 
     info = "sem tentativa"
     feitas = 0
     for n in range(1, tentativas + 1):
+        if envio.limitar(ESPERA_CONFIRMACAO_S + FOLGA_MINIMA_S) < FOLGA_MINIMA_S:
+            if feitas == 0:
+                info = envio.resultado(envio.TEMPO, "prazo do ciclo esgotado antes da tentativa; nada foi enviado")[1]
+            break
         feitas = n
         ok, info, pode_repetir = _enviar_uma_vez(mensagem, chave_envio)
         if ok:
@@ -1220,8 +1236,49 @@ def _enviar_com_retentativas(mensagem: str, tentativas: int, chave_envio: str | 
         if not pode_repetir or envio.codigo(info) not in envio.ANTES_DO_ENTER:
             break
         if n < tentativas:
-            time.sleep(8 * n)
+            pausa = 8 * n
+            if envio.limitar(pausa + ESPERA_CONFIRMACAO_S + FOLGA_MINIMA_S) < pausa + FOLGA_MINIMA_S:
+                break
+            time.sleep(pausa)
     return False, f"{info} (apos {feitas} tentativa(s))"
+
+
+def reconciliar_incertos() -> list[dict]:
+    """Reconciliacao SOMENTE LEITURA das tentativas sem desfecho: le no chat proprio a mensagem com o id registrado. Confirma
+    quando acha a mensagem certa aceita; senao a chave continua bloqueada. Nunca dispara, nunca libera reenvio.
+    Devolve [{chave, estado: 'confirmado'|'incerto'|'sem_leitura', motivo, hash_texto}]. Pega a posse so para ler sem disputa."""
+    try:
+        pend = envio.pendentes()
+    except envio.DiarioIlegivel:
+        return [{"chave": "*", "estado": "sem_leitura", "motivo": "diario de envio ilegivel", "hash_texto": None}]
+    if not pend:
+        return []
+    quem = _posse_quem()
+
+    def _r(x, estado, motivo):
+        return {"chave": x["chave"], "estado": estado, "motivo": motivo, "hash_texto": x.get("hash_texto")}
+
+    ok_posse, motivo = _adquirir_posse_zap(quem, espera_max_s=60)
+    if not ok_posse:
+        return [_r(x, "sem_leitura", f"posse indisponivel: {motivo}") for x in pend]
+    try:
+        with sync_playwright() as p:
+            porta = _conectar_porta(p)
+            if porta is None or not porta.preparar():
+                return [_r(x, "sem_leitura", "aba ou wa-js indisponivel") for x in pend]
+            st = porta.estado()
+            esperado = carregar_destino_config()
+            if not esperado or _digitos_conta(st.get("conta")) != esperado:
+                return [_r(x, "sem_leitura", "conta logada nao confere com a esperada") for x in pend]
+            ids = _ids_proprios(st)
+            return [_r(x, *_reconciliar(porta, x["chave"], x, ids)) for x in pend]
+    except Exception as exc:  # noqa: BLE001
+        return [_r(x, "sem_leitura", f"falha na leitura ({type(exc).__name__})") for x in pend]
+    finally:
+        try:
+            _soltar_posse_zap(quem)
+        except Exception as exc:  # noqa: BLE001
+            _aviso_limpeza("a posse da aba", exc)
 
 
 def main() -> int:
