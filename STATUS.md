@@ -10,7 +10,7 @@ Atualizado em 13/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 ## Radar de ofertas em várias fontes
 
 - [Plano de implementação](docs/ecossistema/19-plano-radar-multifonte.md) registrado no [PRD, seção 9.1](docs/central-compras-prd-v2.md). A seção 7.1 organiza S01 a S12 e a trilha de lives L1 e L2. Código, alertas e agendamentos preservados.
-- **Próxima etapa S01**, diagnóstico antes das correções. Roteiro de execução em `dados/docs/sprints-radar-claude.md` e revisão de cada entrega em `dados/STATUS.md`, no repositório privado. Nenhuma sprint executada nesta preparação.
+- **S01 revisada, correção S01-R1 pendente.** Ajustar a reprodução isolada e separar os períodos do diagnóstico antes da S02. Roteiro em `dados/docs/sprints-radar-claude.md` e parecer em `dados/STATUS.md`, no repositório privado. Nenhuma alteração funcional nesta revisão.
 
 ## Pendências
 
