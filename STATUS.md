@@ -10,11 +10,12 @@ Atualizado em 13/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 ## Radar de ofertas em várias fontes
 
 - [Plano de implementação](docs/ecossistema/19-plano-radar-multifonte.md) registrado no [PRD, seção 9.1](docs/central-compras-prd-v2.md). A seção 7.1 organiza S01 a S12 e a trilha de lives L1 e L2. Código, alertas e agendamentos preservados.
-- **S01 revisada, correção S01-R1 pendente.** Ajustar a reprodução isolada e separar os períodos do diagnóstico antes da S02. Roteiro em `dados/docs/sprints-radar-claude.md` e parecer em `dados/STATUS.md`, no repositório privado. Nenhuma alteração funcional nesta revisão.
+- **S01 aprovada após a revisão da S01-R1. Próxima etapa S02.** Corrigir o envio e impedir que uma falha da fila interrompa a coleta. Roteiro em `dados/docs/sprints-radar-claude.md` e parecer em `dados/STATUS.md`, no repositório privado. A entrega real ainda não foi validada.
 
 ## Pendências
 
-- [ ] S01 a S03. Medir falhas e cobertura antes de corrigir o envio, a janela e a fila.
+- [x] S01. Diagnóstico reproduzido e correção S01-R1 validada em 13/12/2026.
+- [ ] S02 e S03. Proteger o envio, isolar falhas e corrigir a janela e a revalidação da fila.
 - [ ] S04 a S08. Implementar a busca e a decisão por alvo, revisar fontes e medir cadência.
 - [ ] S09 a S12. Ensaiar, observar em sombra, auditar, homologar por fonte e provar expansão.
 - [ ] L1 e L2. Verificar com lives reais as capacidades permitidas e testar somente as demonstradas.
