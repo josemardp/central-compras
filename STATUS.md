@@ -9,13 +9,15 @@ Atualizado em 13/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 
 ## Radar de ofertas em várias fontes
 
-- [Plano de implementação](docs/ecossistema/19-plano-radar-multifonte.md) registrado no [PRD, seção 9.1](docs/central-compras-prd-v2.md). Só planejamento. Código, alertas e agendamentos preservados. Parâmetros e linha de base do primeiro caso em `dados/STATUS.md`, no repositório privado.
+- [Plano de implementação](docs/ecossistema/19-plano-radar-multifonte.md) registrado no [PRD, seção 9.1](docs/central-compras-prd-v2.md). A seção 7.1 organiza S01 a S12 e a trilha de lives L1 e L2. Código, alertas e agendamentos preservados.
+- **Próxima etapa S01**, diagnóstico antes das correções. Roteiro de execução em `dados/docs/sprints-radar-claude.md` e revisão de cada entrega em `dados/STATUS.md`, no repositório privado. Nenhuma sprint executada nesta preparação.
 
 ## Pendências
 
-- [ ] Radar A e B. Reproduzir falhas do envio compartilhado, testar a janela que cruza a meia-noite e medir a cobertura por canal. Começar com transporte falso e banco temporário.
-- [ ] Radar C a G. Implementar preço-alvo em sombra, validar Pelando e Telegram, homologar e testar a segunda categoria conforme os critérios do plano.
-- [ ] Radar L. Em paralelo, verificar com lives reais quais informações podem ser acompanhadas com permissão e em tempo útil.
+- [ ] S01 a S03. Medir falhas e cobertura antes de corrigir o envio, a janela e a fila.
+- [ ] S04 a S08. Implementar a busca e a decisão por alvo, revisar fontes e medir cadência.
+- [ ] S09 a S12. Ensaiar, observar em sombra, auditar, homologar por fonte e provar expansão.
+- [ ] L1 e L2. Verificar com lives reais as capacidades permitidas e testar somente as demonstradas.
 
 - [ ] `T-CP-02`: eliminar cópias antigas de `motor.py` nos snapshots dentro de `dados/projetos/` (trocar por referência de commit/hash).
 - [ ] `T-CP-05` / `T-CP-06`: modularizar `scripts/central_compras.py` e configurar CI sem rede.

@@ -147,6 +147,29 @@ python -m radar efetividade
 
 Confrontar os resultados com `coletas_ciclo`, os horários efetivos do Windows e o desfecho da fila. Antes do primeiro ajuste, reproduzir em testes o atraso para abrir a sessão, a conversa fora da barra lateral, a confirmação de envio incerta e a janela que atravessa a meia-noite. Depois do ajuste comparar os mesmos cenários e repetir as medições em janelas de mesma duração.
 
+### 7.1. Sprints e revisão independente
+
+Executar uma sprint por vez na trilha principal, de S01 a S12. A S01 mede a situação anterior à correção. A trilha de lives começa com L1 depois da revisão de S01. L2 depende de L1 e S06. As duas só condicionam a entrada de lives no piloto. A inclusão posterior de uma fonte exige observação e revisão próprias.
+
+| Sprint | Bloco | Entrega | Evidência mínima para revisão |
+|---|---|---|---|
+| S01 | A e B | Diagnóstico reproduzível | Causas reproduzidas e métricas com período, origem e limitações. Sem alteração funcional. |
+| S02 | A | Entrega segura no WhatsApp | Destino exato, confirmação de nova saída e tratamento da incerteza comprovados em simulação. |
+| S03 | A | Horários, fila e retomada | Mesma regra de janela e validade na decisão, no despacho e nas duas vias de reenvio. |
+| S04 | C | Busca por produto e cálculo do limite | Cálculo por modalidade e variante, incluindo limite estrito e frete ausente. |
+| S05 | C | Configuração privada e ciclo da busca | Estados, configuração, explicação e migração reversível exercitados em cópia. |
+| S06 | D | Decisão por preço-alvo e deduplicação | Alvo sem histórico elegível em sombra, fluxo antigo preservado e uma decisão por oportunidade. |
+| S07 | E | Pelando e Telegram por canal | Falha parcial visível, edição reconhecida e lote retomado sem perder itens. |
+| S08 | B e E | Cobertura, cadência e custo | Custo e atraso comparados com a referência, sem acelerar consultas reais. |
+| S09 | F | Ensaio completo e abertura da sombra | Matriz ensaiada. Para iniciar a contagem, comprovar primeiro ciclo real em sombra. |
+| S10 | F | Auditoria da semana em sombra | Sete dias completos, amostra independente e parecer por fonte, com insuficiências explícitas. |
+| S11 | F | Piloto controlado e reversão | Escopo e reversão demonstrados. Distinguir preparação, autorização, ativação e entrega. |
+| S12 | G | Expansão e fechamento | Segunda categoria e fonte adicional exercitadas, com custo e limites documentados. |
+| L1 | L | Prova de viabilidade das lives | Acesso permitido e precisão por capacidade. Sem evidência, registrar resultado inconclusivo. |
+| L2 | L | Sessões e ofertas de live | Cobrir somente capacidades demonstradas. Se cabível, limitar a entrada a evidência fornecida pelo comprador. |
+
+O executor entrega um relatório por sprint com versões, arquivos, comandos, testes, resultado de cada critério, limites da evidência, efeitos na operação e forma de reversão. O revisor confere a origem, reproduz os testes e registra o parecer no STATUS. A correção de uma falha volta para revisão na mesma sprint. Pendências de campo podem permitir trabalho independente em cópia, sem liberar uso real.
+
 ## 8. Testes e critérios de liberação
 
 | Cenário de teste | Resultado obrigatório |
