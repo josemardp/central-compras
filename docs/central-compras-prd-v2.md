@@ -3,7 +3,7 @@
 **Versão:** 2.0
 **Autor:** Josemar de Paula (com Claude como arquiteto)
 **Substitui:** PRD v1.0
-**Status:** Pronto para bootstrap (Fase 0)
+**Status:** Documento de referência. A evolução do Radar está na seção 9.1. O andamento do motor fica no [STATUS](../STATUS.md).
 
 ---
 
@@ -305,6 +305,16 @@ Esta seção existe para o sistema não prometer o que não entrega.
 **Protocolo prático:** a IA levanta e preenche as linhas com `fonte: web`; você abre os 3–5 finalistas, confere e cola de volta os números reais, virando `fonte: manual`. Só linha `manual` fecha compra. Isso leva 5 minutos e elimina 100% do risco de decidir sobre preço fantasma.
 
 ---
+
+### 9.1. Radar de ofertas em várias fontes
+
+**Evolução proposta em 13/12/2026.** O comprador cadastra uma busca, define o produto e as variantes aceitas, o limite estrito ou inclusivo, se considera frete e quais pagamentos aceita. Pode simular, acompanhar, pausar e encerrar a busca. O Radar explica cada decisão e a cobertura efetiva das fontes.
+
+O motor deve reconhecer uma oferta dentro do limite mesmo sem histórico, preservando as regras de confiança, revalidação, horário, orçamento e entrega. Postagens comunitárias, pistas de live e condições dependentes de cupom permanecem distinguíveis de uma cotação manual. A decisão de compra continua com a pessoa.
+
+A primeira etapa usa Pelando e Telegram público. A leitura de produtos em lives depende de um experimento separado. Uma fonte nova deve entrar por um adaptador com capacidades e limites declarados. O critério de expansão é conseguir atender outra categoria e outra fonte sem reescrever o cálculo do preço.
+
+O [plano de implementação](ecossistema/19-plano-radar-multifonte.md) define sequência, testes, critérios de ativação e reversão. As fases originais abaixo permanecem como histórico do projeto.
 
 ## 10. Veredito pós-compra — o loop que fecha o sistema
 
