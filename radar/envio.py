@@ -27,10 +27,22 @@ S02-R2, entrega x tentativa:
 - `ent_h` e o hash do conteudo sem os prefixos de reenvio e de revalidacao, que mudam com o horario;
 - cada tentativa tem o seu id de mensagem (`msg`); `chamada` marca os registros de UMA chamada (nada e herdado pelo relogio);
 - `conta_h` vincula a conta autorizada. Confirmacao de outra conta nao vale como sucesso nem libera reenvio.
+
+S02-R3, tres testemunhas independentes do mesmo registro (`marcar` grava nas tres):
+- `envios.jsonl` (diario), `envios-pendentes.json` (so pendencias) e `envios.db` (SQLite com synchronous=FULL, a testemunha
+  durável: perder ou truncar o diario nao libera repeticao nem esquece uma confirmacao). Pendente em QUALQUER uma bloqueia;
+  confirmado em qualquer uma vale como confirmado. Divergencia entre as referencias de uma mesma tentativa pendente
+  (`conflito`) bloqueia e nunca e resolvida por leitura do canal: fica para revisao.
+- Limite: se as tres sumirem juntas (pasta apagada), nada local prova o passado. O envio para de ter memoria e so a leitura
+  do chat poderia revelar a mensagem; sem ela o risco de repeticao e de um unico envio por entrega perdida.
+- A linha final interrompida (queda no meio da gravacao) e reparada antes da proxima gravacao: nunca precedeu um disparo.
+- A prova de confirmacao carrega conta (`conta_h`) e destino (`alvo_h`). Registro sem conta serve de prova so quando a
+  leitura do canal, naquele momento, acha a mensagem no chat da conta logada.
 """
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime as dt
 import hashlib
@@ -38,6 +50,8 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from typing import Any, Callable
@@ -59,6 +73,7 @@ ANTES_DO_ENTER = frozenset({SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANT
 DESFECHO_INCERTO = "incerto_aguarda_reconciliacao"
 ARQ_DIARIO = "envios.jsonl"
 ARQ_PENDENTES = "envios-pendentes.json"
+ARQ_SOMBRA = "envios.db"
 # Estados do diario. 'enter' e o registro da S02 (antes do Enter), tratado como tentativa sem referencia de mensagem.
 PENDENTE = frozenset({"tentativa", "enter", "incerto"})
 CONFIRMADOS = frozenset({"confirmado", "reconciliado"})
@@ -235,13 +250,74 @@ def _ler_pendentes() -> dict[str, dict[str, Any]]:
     return dados
 
 
-def _gravar_atomico(arq, conteudo: str) -> None:
+def _gravar_atomico(arq, conteudo: str | bytes) -> None:
+    dados = conteudo if isinstance(conteudo, bytes) else conteudo.encode("utf-8")
     tmp = arq.with_name(arq.name + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write(conteudo)
+    with tmp.open("wb") as f:
+        f.write(dados)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, arq)
+
+
+# ------------------------------------------------------------------ testemunha SQLite (S02-R3)
+def _arq_sombra():
+    return _dir() / ARQ_SOMBRA
+
+
+def _sombra(criar: bool = False):
+    arq = _arq_sombra()
+    if not criar and not arq.exists():
+        return None
+    con = sqlite3.connect(str(arq), timeout=30)
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA synchronous=FULL")
+    con.execute("CREATE TABLE IF NOT EXISTS registros (id INTEGER PRIMARY KEY AUTOINCREMENT, chave TEXT NOT NULL, "
+                "estado TEXT NOT NULL, ts TEXT, dados TEXT NOT NULL)")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_reg_chave ON registros(chave, id)")
+    return con
+
+
+def _sombra_gravar(reg: dict[str, Any]) -> None:
+    con = _sombra(criar=True)
+    try:
+        with con:
+            con.execute("INSERT INTO registros (chave, estado, ts, dados) VALUES (?,?,?,?)",
+                        (reg["chave"], reg["estado"], reg.get("ts"), json.dumps(reg, ensure_ascii=False)))
+    finally:
+        con.close()
+
+
+def _sombra_ler(chave_envio: str | None = None) -> list[dict[str, Any]]:
+    try:
+        con = _sombra()
+        if con is None:
+            return []
+        try:
+            q = "SELECT dados FROM registros" + (" WHERE chave = ?" if chave_envio else "") + " ORDER BY id"
+            return [json.loads(r[0]) for r in con.execute(q, (chave_envio,) if chave_envio else ())]
+        finally:
+            con.close()
+    except (sqlite3.Error, ValueError) as exc:
+        raise DiarioIlegivel("testemunha SQLite do diario ilegivel") from exc
+
+
+def _reparar_cauda(arq) -> None:
+    """Gravacao interrompida deixa uma linha final sem quebra de linha. Se ela e um registro completo, so falta o `\\n`;
+    se e fragmento, descarta (um fragmento nunca precedeu disparo: o disparo so vem depois do fsync). Sem isto, o proximo
+    registro seria colado ao fragmento e o diario inteiro viraria ilegivel (bloqueio de todos os envios)."""
+    if not arq.exists() or arq.stat().st_size == 0:
+        return
+    dados = arq.read_bytes()
+    if dados.endswith(b"\n"):
+        return
+    i = dados.rfind(b"\n")
+    try:
+        r = json.loads(dados[i + 1:].decode("utf-8"))
+        completo = isinstance(r, dict) and "chave" in r and "estado" in r
+    except (ValueError, UnicodeDecodeError):
+        completo = False
+    _gravar_atomico(arq, dados + b"\n" if completo else dados[:i + 1])
 
 
 def _compactar() -> None:
@@ -264,16 +340,29 @@ def _compactar() -> None:
         elif r is ult and str(r.get("ts", "")) >= corte:
             manter.append(r)
     _gravar_atomico(_arq(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in manter))
+    try:    # a testemunha SQLite segue a mesma regra de retencao (so descarta chave resolvida ha mais de 30 dias)
+        con = _sombra()
+        if con is not None:
+            try:
+                with con:
+                    con.execute("DELETE FROM registros WHERE chave IN (SELECT chave FROM registros r WHERE id = "
+                                "(SELECT MAX(id) FROM registros WHERE chave = r.chave) AND estado IN ('confirmado','reconciliado','abortado') "
+                                "AND ts < ?)", (corte,))
+            finally:
+                con.close()
+    except sqlite3.Error:
+        pass
 
 
 def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
-    """Anexa um registro com fsync e atualiza a lista de pendencias. LEVANTA em falha: quem vai disparar precisa saber que
-    nao registrou. Registros pendentes herdam a referencia (mensagem, destino, texto) do registro anterior da chave."""
+    """Anexa um registro com fsync (diario e testemunha SQLite) e atualiza a lista de pendencias. LEVANTA em falha: quem vai
+    disparar precisa saber que nao registrou. Registros pendentes herdam a referencia (mensagem, destino, texto) do anterior."""
     d = _dir()
     d.mkdir(parents=True, exist_ok=True)
     arq = _arq()
     if arq.exists() and arq.stat().st_size > _MAX_BYTES:
         _compactar()
+    _reparar_cauda(arq)
     try:
         pend = _ler_pendentes()
     except DiarioIlegivel:
@@ -288,6 +377,11 @@ def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
         f.write(json.dumps(reg, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    try:
+        _sombra_gravar(reg)
+    except sqlite3.Error as exc:
+        if estado in PENDENTE:
+            raise OSError("testemunha SQLite do diario indisponivel") from exc   # registrado no diario; o disparo nao segue
     if pend is None:
         if estado in PENDENTE:
             raise OSError("lista de pendencias ilegivel")  # registrado no diario; o disparo nao segue
@@ -301,28 +395,39 @@ def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
     _gravar_atomico(_arq_pendentes(), json.dumps(pend, ensure_ascii=False, sort_keys=True))
 
 
-def situacao(chave_envio: str) -> dict[str, Any] | None:
-    """Estado atual da chave, sem janela de tempo. Pendente se o ultimo registro do diario OU a lista de pendencias disser
-    pendente. LEVANTA DiarioIlegivel quando nao da para saber."""
-    regs = [r for r in _ler_registros() if r.get("chave") == chave_envio]
-    pend = _ler_pendentes().get(chave_envio)
-    ult = regs[-1] if regs else None
-    if pend is None and (ult is None or ult.get("estado") not in PENDENTE):
-        return ult
-    # Pendente. A referencia do disparo vem da lista de pendencias ou dos registros desde o ultimo desfecho (nunca de uma
-    # tentativa anterior ja resolvida).
-    desde_desfecho = []
+def _desde_desfecho(regs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    acum: list[dict[str, Any]] = []
     for r in regs:
-        desde_desfecho = [] if r.get("estado") in RESOLVIDO else desde_desfecho + [r]
-    base = dict(ult) if ult and ult.get("estado") in PENDENTE else {**(pend or {})}
+        acum = [] if r.get("estado") in RESOLVIDO else acum + [r]
+    return acum
+
+
+def situacao(chave_envio: str) -> dict[str, Any] | None:
+    """Estado atual da chave, sem janela de tempo, combinando as tres testemunhas. Pendente em qualquer uma = pendente;
+    confirmado em qualquer uma (e nenhuma pendente) = confirmado. `conflito=True` quando as referencias da tentativa pendente
+    divergem entre as testemunhas. LEVANTA DiarioIlegivel quando nao da para saber."""
+    regs_a = [r for r in _ler_registros() if r.get("chave") == chave_envio]
+    regs_b = _sombra_ler(chave_envio)
+    pend = _ler_pendentes().get(chave_envio)
+    ultimos = [r[-1] for r in (regs_a, regs_b) if r]
+    pendentes_v = [u for u in ultimos if u.get("estado") in PENDENTE]
+    if pend is None and not pendentes_v:
+        conf = [u for u in ultimos if u.get("estado") in CONFIRMADOS]
+        return conf[0] if conf else (ultimos[0] if ultimos else None)
+    base = dict(pendentes_v[0]) if pendentes_v else {**(pend or {})}
     if base.get("estado") not in PENDENTE:
         base["estado"] = "incerto"
+    fontes = [pend or {}, *reversed(_desde_desfecho(regs_a)), *reversed(_desde_desfecho(regs_b))]
     for k in REF_CAMPOS:
         if base.get(k) is None:
-            for fonte in [pend or {}, *reversed(desde_desfecho)]:
-                if fonte.get(k) is not None:
-                    base[k] = fonte[k]
+            for f in fontes:
+                if f.get(k) is not None:
+                    base[k] = f[k]
                     break
+    vistas = [x for x in (*pendentes_v, pend) if x]
+    for k in REF_CAMPOS:
+        if len({x[k] for x in vistas if x.get(k) is not None}) > 1:
+            base["conflito"] = True
     base["chave"] = chave_envio
     return base
 
@@ -333,15 +438,22 @@ def pendentes() -> list[dict[str, Any]]:
     ultimos: dict[str, str] = {}
     for r in _ler_registros():
         ultimos[r["chave"]] = r.get("estado")
-    chaves |= {k for k, e in ultimos.items() if e in PENDENTE}
+    sombra: dict[str, str] = {}
+    for r in _sombra_ler():
+        sombra[r["chave"]] = r.get("estado")
+    # pendente no ULTIMO registro de qualquer das duas testemunhas (um pendente antigo ja resolvido nao conta)
+    chaves |= {k for k, e in ultimos.items() if e in PENDENTE} | {k for k, e in sombra.items() if e in PENDENTE}
     return [s for k in sorted(chaves) if (s := situacao(k))]
 
 
-def marcar_se_pendente(chave_envio: str, esperada: str | None, estado: str, /, **campos: Any) -> bool:
-    """Grava so se a tentativa pendente ainda e a mesma que foi lida (`esperada` = sufixo do id). Leitura antiga nunca
-    resolve tentativa nova. Quem chama segura a trava de envio."""
+def marcar_se_pendente(chave_envio: str, lida: dict[str, Any] | None, estado: str, /, **campos: Any) -> bool:
+    """Grava so se a tentativa pendente ainda e EXATAMENTE a que foi lida: a referencia completa (mensagem, destino, texto,
+    entrega e conta) tem de coincidir, e as testemunhas nao podem divergir entre si. Leitura antiga nunca resolve tentativa
+    nova nem apaga pendencia diferente. Quem chama segura a trava de envio."""
     atual = situacao(chave_envio)
-    if not atual or atual.get("estado") not in PENDENTE or atual.get("msg") != esperada:
+    if not atual or atual.get("estado") not in PENDENTE or atual.get("conflito") or not isinstance(lida, dict):
+        return False
+    if any(lida.get(k) != atual.get(k) for k in REF_CAMPOS):
         return False
     marcar(chave_envio, estado, **campos)
     return True
@@ -372,10 +484,96 @@ def pendente(chave_envio: str, ent_h: str | None = None) -> bool:
     return s.get("estado") in PENDENTE and (ent_h is None or mesma_entrega(s, chave_envio, ent_h))
 
 
-def confirmada(chave_envio: str, ent_h: str) -> bool:
-    """A entrega ja foi confirmada no diario (recupera queda entre o diario e o banco, sem novo disparo)."""
+def confirmada(chave_envio: str, ent_h: str, conta_h: str | None = None) -> bool:
+    """A entrega ja foi confirmada no diario (recupera queda entre o diario e o banco, sem novo disparo). Com `conta_h`, so
+    vale a confirmacao registrada para ESSA conta; registro sem conta nao serve de prova sem a leitura do canal."""
     s = _situacao_ou_nada(chave_envio) or {}
-    return s.get("estado") in CONFIRMADOS and mesma_entrega(s, chave_envio, ent_h)
+    if s.get("estado") not in CONFIRMADOS or s.get("conflito") or not mesma_entrega(s, chave_envio, ent_h):
+        return False
+    return conta_h is None or s.get("conta_h") == conta_h
+
+
+def conta_esperada_h() -> str | None:
+    """Hash da conta autorizada na configuracao privada, ou None se nao da para saber (o canal ainda nao foi carregado)."""
+    mod = sys.modules.get("scripts.rastrear_robos_bf")
+    try:
+        dig = mod.carregar_destino_config() if mod is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+    return hash_id(dig) if dig else None
+
+
+def sem_saldo(info: Any) -> bool:
+    """O prazo do ciclo acabou (resultado de tempo com o saldo abaixo da folga minima, mesmo que o tempo tenha acabado DENTRO do
+    canal): nao foi tentativa de entrega e nao gasta o contador do item."""
+    r = restante()
+    return codigo(info) == TEMPO and r is not None and r < FOLGA_MINIMA_S
+
+
+def prova_compativel(reg: dict[str, Any] | None, conta_h: str | None, alvos_h: set[str] | None = None) -> bool:
+    """Registro confirmado serve de prova NESTA conta e NESTE destino? Conta: `conta_h` do registro igual a conta atual;
+    sem `conta_h` (S02-R1) so vale se o destino registrado e um chat proprio desta conta lido agora (`alvos_h`). Destino:
+    `alvo_h` obrigatorio; com a leitura ao vivo (`alvos_h`) tem de ser um dos chats proprios atuais. Sem `alvos_h` (rota
+    offline) nao da para ver o chat atual: confere so conta e presenca do destino registrado."""
+    if not reg or not conta_h or not reg.get("alvo_h"):
+        return False
+    if reg.get("conta_h") and reg["conta_h"] != conta_h:
+        return False
+    if alvos_h is not None:
+        return reg["alvo_h"] in alvos_h
+    return bool(reg.get("conta_h"))
+
+
+def herdar(nova: str, antiga: str, ent_h: str) -> bool:
+    """Copia para a chave `nova` a prova (pendente ou confirmada) da chave `antiga`, sem apagar a original. Nunca enfraquece
+    o que `nova` ja tem. Usada na adocao de itens da fila antigos pela identidade da origem."""
+    try:
+        a, n = situacao(antiga), situacao(nova)
+    except DiarioIlegivel:
+        return False
+    if not a or a.get("estado") not in PENDENTE | CONFIRMADOS:
+        return False
+    a_pend = a["estado"] in PENDENTE
+    if n and (n.get("estado") in PENDENTE or (n.get("estado") in CONFIRMADOS and not a_pend)):
+        return False
+    ref = {k: a[k] for k in REF_CAMPOS if a.get(k) is not None}
+    ref["ent_h"] = ent_h
+    marcar(nova, "incerto" if a_pend else "confirmado", via="herdado", herdado_de=antiga, **ref)
+    return True
+
+
+def msg_reivindicada(chave_envio: str, msg: str | None, alvo_h: str | None) -> str | None:
+    """Outra entrega (outra chave) ja registrou ESTA mesma mensagem do chat (pendente ou confirmada)? Uma mensagem so prova
+    uma entrega. Copias herdadas da mesma entrega (chave antiga da fila) nao contam. Devolve a chave concorrente."""
+    if not msg:
+        return None
+    meus = [r for r in _ler_registros() if r.get("chave") == chave_envio]
+    herdei = {r.get("herdado_de") for r in meus if r.get("herdado_de")}
+    for r in _ler_registros():
+        ch = r.get("chave")
+        if ch == chave_envio or ch in herdei or r.get("herdado_de") == chave_envio:
+            continue
+        if r.get("msg") == msg and (alvo_h is None or r.get("alvo_h") in (None, alvo_h)) and r.get("estado") in PENDENTE | CONFIRMADOS:
+            return str(ch)
+    return None
+
+
+_SO_LEITURA: contextvars.ContextVar[bool] = contextvars.ContextVar("envio_so_leitura", default=False)
+
+
+@contextlib.contextmanager
+def so_leitura():
+    """Dentro do bloco o canal pode LER e confirmar o que ja saiu, mas nunca dispara mensagem nova (o item esta bloqueado por
+    disparo anterior sem desfecho e nao passou pela revalidacao nem pelo rotulo de reenvio)."""
+    tok = _SO_LEITURA.set(True)
+    try:
+        yield
+    finally:
+        _SO_LEITURA.reset(tok)
+
+
+def so_leitura_ativo() -> bool:
+    return _SO_LEITURA.get()
 
 
 def estado_na_chamada(chave_envio: str, marca: str | None) -> str | None:

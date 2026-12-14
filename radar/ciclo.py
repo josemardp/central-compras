@@ -118,7 +118,9 @@ def executar_ciclo(
     _t = time.perf_counter()
     # Identidade da entrega por origem e conteudo, levada ate a fila: a mesma mensagem nunca e disparada duas vezes.
     entrega = f"relatorio:{origem}:{envio.hash_texto(mensagem)}"
-    ok, info = envio.chamar(enviar_fn, mensagem, entrega)
+    # Item antigo da fila com este conteudo (esquema anterior, sem identidade): adota a identidade e herda a prova ANTES de disparar.
+    bloqueio = outbox.adotar_legado(con, texto=mensagem, origem=origem, tipo="relatorio", entrega=entrega) if con is not None else None
+    ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, mensagem, entrega)
     try:
         from . import latencia
         latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duracao_s=round(time.perf_counter() - _t, 2), chars=len(mensagem))
@@ -132,6 +134,10 @@ def executar_ciclo(
         else:
             _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
     if ok and con is not None:
+        try:
+            outbox.aplicar_reconciliacao(con)       # item da fila que esta mesma entrega confirmou deixa de ficar incerto
+        except Exception as exc:  # noqa: BLE001
+            _aviso(f"{rotulo}: conciliacao da fila falhou ({type(exc).__name__}); nada reenviado")
         try:
             for _id, ok_r, info_r in outbox.drenar(con, enviar_fn):
                 print(f"[ZAP-REENVIO] id={_id} ok={ok_r} | {info_r}")

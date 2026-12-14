@@ -285,7 +285,8 @@ def processar_oferta(
         from . import envio
 
         entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
-        ok, info = envio.chamar(enviar_fn, msg, entrega)
+        bloqueio = outbox.adotar_legado(con, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id)
+        ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, msg, entrega)
         modo, porque = ("real", info) if ok else ("falha", info)
         if not ok:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.

@@ -28,6 +28,11 @@ MARCADORES_PROIBIDOS = ("550090000000", "9000-0000", "90001", "@josemar_ficticio
                         "CORPO_SINTETICO")
 
 
+import itertools as _itertools
+
+_SEQ_IDS = _itertools.count(1)
+
+
 class AbaFalsa:
     """Estado minimo do WhatsApp Web: conta, conversas, conversa aberta, busca, rascunho por conversa, mensagens."""
 
@@ -88,7 +93,7 @@ class AbaFalsa:
             if not self.pronto:
                 raise RuntimeError("wa-js nao pronta")
             self.acoes["gerar_id"] += 1
-            self._seq += 1
+            self._seq = next(_SEQ_IDS)         # unico no processo: ids reaproveitados entre testes eram so artefato do falso
             return f"true_{a['id']}_G{self._seq:06d}AB{self.sufixo_id}"
         if op == "enviar":
             return self._enviar(a)

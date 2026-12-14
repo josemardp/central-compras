@@ -742,7 +742,7 @@ function wpp(o) {
 }
 (async () => {
   const out = {};
-  const env = (W, a) => { global.window = {WPP: W}; return porta(a); };
+  const env = (W, a) => { global.window = {WPP: W, location: {origin: 'https://web.whatsapp.com'}}; return porta(a); };
   const tenta = async (W, a) => { try { return await Promise.race([env(W, a),
         new Promise(ok => setTimeout(() => ok({travou: true}), 1500).unref())]); } catch (e) { return {excecao: true}; } };
   const vivo = setTimeout(() => {}, 20000);
@@ -762,13 +762,13 @@ function wpp(o) {
                             ['recebida', 'false_' + LID + '_3EB0ABCDEF12']])
     await caso('id_' + nome, {}, Object.assign({}, base, {msg_id: id}));
   await caso('envio_nunca', {envioNunca: true}, base);
-  await caso('gerar_nunca', {idNunca: true}, {op: 'gerar_id', id: LID, limite_ms: 100});
-  await caso('gerar', {}, {op: 'gerar_id', id: LID, limite_ms: 100});
-  await caso('gerar_sem_auth', {autenticado: false}, {op: 'gerar_id', id: LID});
-  await caso('msg_sem_auth', {autenticado: false}, {op: 'msg', id: ID});
+  await caso('gerar_nunca', {idNunca: true}, {op: 'gerar_id', id: LID, conta: '550090000000', limite_ms: 100});
+  await caso('gerar', {}, {op: 'gerar_id', id: LID, conta: '550090000000', limite_ms: 100});
+  await caso('gerar_sem_auth', {autenticado: false}, {op: 'gerar_id', id: LID, conta: '550090000000'});
+  await caso('msg_sem_auth', {autenticado: false}, {op: 'msg', id: ID, conta: '550090000000'});
   const m = {id: {toString: () => ID + 'Z', fromMe: true, remote: {_serialized: LID}}, ack: 1, type: 'chat', body: 'CORPO'};
-  await caso('msg_store', {msgs: {[ID]: m}}, {op: 'msg', id: ID});
-  await caso('msg_busca', {remotas: {[ID]: m}}, {op: 'msg', id: ID});
+  await caso('msg_store', {msgs: {[ID]: m}}, {op: 'msg', id: ID, conta: '550090000000'});
+  await caso('msg_busca', {remotas: {[ID]: m}}, {op: 'msg', id: ID, conta: '550090000000'});
   clearTimeout(vivo);
   console.log(JSON.stringify(out));
   process.exit(0);
@@ -801,7 +801,9 @@ function wpp(o) {
     def test_formato_do_id_e_ida_e_volta(self):
         self.assertIs(self.out["out"]["enviado"], True)
         self.assertEqual(self.out["gerar"], "true_90001@lid_3EB0ABCDEF12_out")
-        self.assertIs(self.out["sem_msgkey"]["enviado"], True)
+        # S02-R3: sem MsgKey.fromString nao ha como provar o formato do id; a ponte recusa (a S02-R2 disparava nesse caso)
+        self.assertEqual(self.out["sem_msgkey"], {"enviado": False, "motivo": "id_invalido"})
+        self.assertEqual(self.out["sem_msgkey_n"], 0)
         for caso in ("id_in", "id_participante", "id_terceiro", "id_recebida", "reserializa"):
             with self.subTest(caso):
                 self.assertEqual(self.out[caso], {"enviado": False, "motivo": "id_invalido"})

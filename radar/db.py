@@ -8,8 +8,10 @@ continua intacto; o banco guarda uma copia normalizada e idempotente.
 from __future__ import annotations
 
 import datetime as dt
-import shutil
+import os
+import re
 import sqlite3
+import time
 from pathlib import Path
 
 from . import caminhos
@@ -118,6 +120,7 @@ MIGRACOES: list[tuple[int, str, str, str]] = [
         );
         """,
         """
+        DROP TABLE IF EXISTS outbox_entrega_salva;
         DROP TABLE outbox;
         DROP TABLE fontes_saude;
         DROP TABLE jobs_estado;
@@ -222,8 +225,20 @@ MIGRACOES: list[tuple[int, str, str, str]] = [
     (
         5,
         "identidade estavel da entrega na fila (a mesma do diario de envio), da origem ao reenvio",
-        "ALTER TABLE outbox ADD COLUMN entrega TEXT;",
-        "ALTER TABLE outbox DROP COLUMN entrega;",
+        """
+        ALTER TABLE outbox ADD COLUMN entrega TEXT;
+        CREATE TABLE IF NOT EXISTS outbox_entrega_salva (outbox_id INTEGER PRIMARY KEY, criado_em TEXT, texto TEXT, entrega TEXT);
+        UPDATE outbox SET entrega = (SELECT s.entrega FROM outbox_entrega_salva s
+                                     WHERE s.outbox_id = outbox.id AND s.criado_em = outbox.criado_em AND s.texto = outbox.texto)
+        WHERE entrega IS NULL AND EXISTS (SELECT 1 FROM outbox_entrega_salva s
+                                          WHERE s.outbox_id = outbox.id AND s.criado_em = outbox.criado_em AND s.texto = outbox.texto);
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS outbox_entrega_salva (outbox_id INTEGER PRIMARY KEY, criado_em TEXT, texto TEXT, entrega TEXT);
+        INSERT OR REPLACE INTO outbox_entrega_salva (outbox_id, criado_em, texto, entrega)
+            SELECT id, criado_em, texto, entrega FROM outbox WHERE entrega IS NOT NULL;
+        ALTER TABLE outbox DROP COLUMN entrega;
+        """,
     ),
 ]
 
@@ -234,11 +249,25 @@ def agora() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+_RE_ADD = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.I)
+_RE_DROP = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+DROP\s+COLUMN\s+(\w+)", re.I)
+
+
 def _conectar(caminho: Path) -> sqlite3.Connection:
     con = sqlite3.connect(str(caminho), timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA busy_timeout=30000")
+    # Trocar o modo do diario pede um bloqueio que o SQLite as vezes recusa sem esperar (varias aberturas ao mesmo tempo).
+    limite = time.monotonic() + 30.0
+    while True:
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or time.monotonic() > limite:
+                con.close()
+                raise
+            time.sleep(0.05)
     con.execute("PRAGMA foreign_keys=ON")
     return con
 
@@ -251,47 +280,144 @@ def versao_aplicada(con: sqlite3.Connection) -> int:
     return int(row["v"] or 0)
 
 
+def _destino_unico(base: Path) -> Path:
+    """Reserva um nome que ainda nao existe (criacao exclusiva): dois backups no mesmo segundo nunca se sobrescrevem."""
+    for i in range(1000):
+        cand = base if i == 0 else base.with_name(f"{base.stem}-{i}{base.suffix}")
+        try:
+            os.close(os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return cand
+        except FileExistsError:
+            continue
+    raise OSError("sem nome livre para o backup")
+
+
 def backup(caminho: Path | None = None, motivo: str = "manual") -> Path | None:
-    """Copia o banco (com o WAL consolidado) para backups/. Retorna None se ainda nao existe."""
+    """Copia consistente do banco (API de backup do SQLite) para backups/, sempre num arquivo novo. None se ainda nao existe."""
     origem = caminho or caminhos.db_path()
     if not origem.exists():
         return None
-    destino = caminhos.backups_dir() / f"radar-{dt.datetime.now():%Y%m%d-%H%M%S}-{motivo}.db"
+    destino = _destino_unico(caminhos.backups_dir() / f"radar-{dt.datetime.now():%Y%m%d-%H%M%S}-{motivo}.db")
     con = _conectar(origem)
+    copia = sqlite3.connect(str(destino))
     try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.backup(copia)
     finally:
+        copia.close()
         con.close()
-    shutil.copy2(origem, destino)
     return destino
 
 
+def _instrucoes(sql: str) -> list[str]:
+    saida: list[str] = []
+    atual: list[str] = []
+    for linha in sql.splitlines():
+        atual.append(linha)
+        txt = "\n".join(atual)
+        if sqlite3.complete_statement(txt):
+            if txt.strip():
+                saida.append(txt.strip())
+            atual = []
+    resto = "\n".join(atual).strip()
+    if resto:
+        saida.append(resto)
+    return saida
+
+
+def _colunas(con: sqlite3.Connection, tabela: str) -> set[str]:
+    return {r[1] for r in con.execute(f"PRAGMA table_info({tabela})")}
+
+
+def _executar(con: sqlite3.Connection, sql: str) -> None:
+    """Executa as instrucoes uma a uma. ADD COLUMN de coluna que ja existe e DROP COLUMN de coluna ausente sao
+    ignorados: a mesma etapa pode ser refeita depois de uma queda sem falhar."""
+    for st in _instrucoes(sql):
+        m = _RE_ADD.match(st)
+        if m and m.group(2) in _colunas(con, m.group(1)):
+            continue
+        m = _RE_DROP.match(st)
+        if m and m.group(2) not in _colunas(con, m.group(1)):
+            continue
+        con.execute(st)
+
+
+def _transacao(con: sqlite3.Connection, fn):
+    """Uma transacao so, com bloqueio de escrita desde o inicio: esquema e registro da versao entram juntos ou nao entram."""
+    if con.in_transaction:
+        con.commit()
+    anterior = con.isolation_level
+    con.isolation_level = None
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            r = fn()
+        except BaseException:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        con.execute("COMMIT")
+        return r
+    finally:
+        con.isolation_level = anterior
+
+
+def _garantir_esquema(con: sqlite3.Connection) -> None:
+    """Repara esquema que ficou atras da versao registrada (ex.: reversao interrompida pelo codigo anterior)."""
+    aplicada = versao_aplicada(con)
+    for versao, _, sql_up, _ in MIGRACOES:
+        if versao > aplicada:
+            continue
+        for st in _instrucoes(sql_up):
+            m = _RE_ADD.match(st)
+            if m and _colunas(con, m.group(1)) and m.group(2) not in _colunas(con, m.group(1)):
+                try:
+                    con.execute(st)
+                    con.commit()
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
+
+
 def migrar(con: sqlite3.Connection, alvo: int | None = None) -> list[int]:
-    """Aplica migracoes pendentes ate `alvo` (padrao: a mais nova). Retorna as versoes aplicadas."""
+    """Aplica migracoes pendentes ate `alvo` (padrao: a mais nova). Cada versao e uma transacao: o esquema e o registro da
+    versao nunca ficam em estados diferentes, e duas aberturas ao mesmo tempo nao aplicam a mesma versao duas vezes."""
     alvo = VERSAO_ATUAL if alvo is None else alvo
-    atual = versao_aplicada(con)
     aplicadas: list[int] = []
     for versao, descricao, sql_up, _ in MIGRACOES:
-        if atual < versao <= alvo:
-            con.executescript("BEGIN;" + sql_up + "COMMIT;")
-            con.execute(
-                "INSERT INTO schema_migracoes (versao, descricao, aplicada_em) VALUES (?,?,?)",
-                (versao, descricao, agora()),
-            )
-            con.commit()
+        if not (versao <= alvo and versao_aplicada(con) < versao):
+            continue
+
+        def passo(versao=versao, descricao=descricao, sql_up=sql_up):
+            if versao_aplicada(con) >= versao:      # outra abertura ja aplicou enquanto esta esperava o bloqueio
+                return False
+            _executar(con, sql_up)
+            con.execute("INSERT INTO schema_migracoes (versao, descricao, aplicada_em) VALUES (?,?,?)", (versao, descricao, agora()))
+            return True
+
+        if _transacao(con, passo):
             aplicadas.append(versao)
     return aplicadas
 
 
 def reverter(con: sqlite3.Connection, alvo: int) -> list[int]:
-    """Desfaz migracoes acima de `alvo` (rollback). Faca backup antes."""
-    atual = versao_aplicada(con)
+    """Desfaz migracoes acima de `alvo` (rollback). Faca backup antes. Cada versao desfeita e uma transacao; a identidade
+    das entregas (v5) fica guardada em `outbox_entrega_salva` e volta ao reaplicar."""
+    _garantir_esquema(con)
     desfeitas: list[int] = []
     for versao, _, _, sql_down in sorted(MIGRACOES, key=lambda m: m[0], reverse=True):
-        if alvo < versao <= atual:
-            con.executescript("BEGIN;" + sql_down + "COMMIT;")
+        if not (alvo < versao <= versao_aplicada(con)):
+            continue
+
+        def passo(versao=versao, sql_down=sql_down):
+            if versao_aplicada(con) < versao:
+                return False
+            _executar(con, sql_down)
             con.execute("DELETE FROM schema_migracoes WHERE versao = ?", (versao,))
-            con.commit()
+            return True
+
+        if _transacao(con, passo):
             desfeitas.append(versao)
     return desfeitas
 
@@ -308,4 +434,6 @@ def abrir(caminho: Path | None = None, *, migrar_automatico: bool = True) -> sql
             backup(destino, motivo="pre-migracao")
             con = _conectar(destino)
         migrar(con)
+    if migrar_automatico:
+        _garantir_esquema(con)
     return con

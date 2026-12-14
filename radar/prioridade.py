@@ -431,7 +431,8 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
     from . import envio
 
     entrega = f"candidato:{c['id']}"
-    ok, info = envio.chamar(enviar_fn, c["mensagem"], entrega)
+    bloqueio = outbox.adotar_legado(con, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=c["oferta_id"])
+    ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, c["mensagem"], entrega)
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).

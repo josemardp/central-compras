@@ -227,7 +227,8 @@ function wpp(o) {
            getMyUserId: () => { log.push('conta'); return {_serialized: o.conta}; }, getMyUserLid: () => ({_serialized: o.lid})},
     whatsapp: {ChatStore: {get: id => o.chats.includes(id) ? {id: {_serialized: id}} : undefined,
                            getModelsArray: () => o.chats.map(id => ({id: {_serialized: id}, t: 1}))},
-               MsgStore: {get: id => o.msgs[id]}},
+               MsgStore: {get: id => o.msgs[id]},
+               MsgKey: {fromString: s => ({toString: () => s, fromMe: true, remote: {_serialized: s.split('_')[1]}})}},
     chat: {getActiveChat: () => ({id: {_serialized: o.ativo}}),
            generateMessageID: async id => ({_serialized: 'true_' + id + '_3EB0ABCDEF12'}),
            getMessageById: async id => { throw new Error('nao achou'); },
@@ -239,10 +240,10 @@ function wpp(o) {
 }
 (async () => {
   const out = {};
-  const env = (W, a) => { global.window = {WPP: W}; return porta(a); };
+  const env = (W, a) => { global.window = {WPP: W, location: {origin: 'https://web.whatsapp.com'}}; return porta(a); };
   let W = wpp(); out.estado = await env(W, {op: 'estado'});
-  W = wpp(); out.gerar = await env(W, {op: 'gerar_id', id: LID});
-  W = wpp(); out.gerar_terceiro = await env(W, {op: 'gerar_id', id: OUTRO});
+  W = wpp(); out.gerar = await env(W, {op: 'gerar_id', id: LID, conta: '550090000000'});
+  W = wpp(); out.gerar_terceiro = await env(W, {op: 'gerar_id', id: OUTRO, conta: '550090000000'});
   const base = {op: 'enviar', id: LID, texto: 'CORPO\nlinha 2', msg_id: 'true_' + LID + '_3EB0ABCDEF12', conta: '550090000000'};
   W = wpp(); out.ok = await env(W, base); out.ok_enviados = W.enviados;
   W = wpp({conta: '551193333444@c.us'}); out.conta = await env(W, base); out.conta_enviados = W.enviados.length;
@@ -254,7 +255,7 @@ function wpp(o) {
   // Nada na pagina intercala entre conferir e disparar: um evento agendado antes da chamada so roda depois do disparo.
   W = wpp(); W.log.length = 0; setTimeout(() => W.log.push('evento_da_pagina'), 0);
   await env(W, base); await new Promise(r => setTimeout(r, 5)); out.ordem = W.log.slice();
-  W = wpp(); await env(W, base); out.msg = await env(W, {op: 'msg', id: base.msg_id}); out.msg_ausente = await env(W, {op: 'msg', id: 'true_' + LID + '_NAOEXISTE'});
+  W = wpp(); await env(W, base); out.msg = await env(W, {op: 'msg', id: base.msg_id, conta: '550090000000'}); out.msg_ausente = await env(W, {op: 'msg', id: 'true_' + LID + '_NAOEXISTE', conta: '550090000000'});
   console.log(JSON.stringify(out));
 })().catch(e => { console.log(JSON.stringify({erro: String(e)})); });
 """
