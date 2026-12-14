@@ -48,6 +48,7 @@ class AbaFalsa:
         self.falha_no_disparo = False       # a ponte levanta depois de disparar (resultado incerto)
         self._sel = False
         self._seq = 0
+        self.sufixo_id = ""                 # o WhatsApp real pode terminar o id do chat consigo mesmo em "_out" (S02-R2)
 
     def chat(self, cid, titulo, t=100, rascunho=None):
         self.chats[cid] = {"titulo": titulo, "t": t, "msgs": [], "rascunho": list(rascunho or [])}
@@ -88,7 +89,7 @@ class AbaFalsa:
                 raise RuntimeError("wa-js nao pronta")
             self.acoes["gerar_id"] += 1
             self._seq += 1
-            return f"true_{a['id']}_G{self._seq:06d}AB"
+            return f"true_{a['id']}_G{self._seq:06d}AB{self.sufixo_id}"
         if op == "enviar":
             return self._enviar(a)
         if op == "msg":
@@ -99,7 +100,7 @@ class AbaFalsa:
                     if m["id"] == a["id"]:
                         if len(m["acks"]) > 1:
                             m["acks"].pop(0)
-                        return {"existe": True, "fromMe": m["fromMe"], "remote": cid, "ack": m["acks"][0], "body": m["body"]}
+                        return {"existe": True, "id": m["id"], "fromMe": m["fromMe"], "remote": cid, "ack": m["acks"][0], "body": m["body"]}
             return {"existe": False}
         raise AssertionError(op)
 
@@ -125,7 +126,7 @@ class AbaFalsa:
                                                 "acks": list(self.acks), "body": (self.ajuste_corpo or (lambda b: b))(a["texto"])})
         if self.falha_no_disparo:
             raise TimeoutError("Timeout 30000ms exceeded (simulado, depois do disparo)")
-        return {"enviado": True}
+        return {"enviado": True, "id": a["msg_id"]}
 
     def disparos(self):
         """Envios efetivamente tentados: Enter (S02) ou disparo pela ponte (S02-R1)."""
@@ -228,7 +229,7 @@ def playwright_falso(pagina):
 
     @contextlib.contextmanager
     def fabrica():
-        yield type("P", (), {"chromium": type("Ch", (), {"connect_over_cdp": staticmethod(lambda _u: Br())})()})()
+        yield type("P", (), {"chromium": type("Ch", (), {"connect_over_cdp": staticmethod(lambda _u, **_k: Br())})()})()
 
     return fabrica
 

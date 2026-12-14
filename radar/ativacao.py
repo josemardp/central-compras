@@ -278,13 +278,13 @@ def teste_entrega(confirmo: bool = False, *, de_novo: bool = False, enviar_fn=No
     ok, info = envio.chamar(enviar_fn, msg)
     t_fim = time.perf_counter()
     # S02: ok so vem com [confirmado] (mensagem nova achada no chat proprio). O canal nao devolve mais trecho do texto.
-    confirmado = bool(ok)
-    res.update(enviado=bool(ok), info=str(info)[:200], confirmado_no_chat=confirmado, espera_s=round(t_inicio - t_criacao, 3),
+    confirmado = ok is True
+    res.update(enviado=confirmado, info=str(info)[:200], confirmado_no_chat=confirmado, espera_s=round(t_inicio - t_criacao, 3),
                duracao_s=round(t_fim - t_inicio, 2), ponta_a_ponta_s=round(t_fim - t_criacao, 2))
-    latencia.registrar("teste_entrega", ok=bool(ok), espera_s=res["espera_s"], duracao_s=res["duracao_s"], ponta_a_ponta_s=res["ponta_a_ponta_s"],
+    latencia.registrar("teste_entrega", ok=confirmado, espera_s=res["espera_s"], duracao_s=res["duracao_s"], ponta_a_ponta_s=res["ponta_a_ponta_s"],
                        confirmado_no_chat=confirmado, chars=len(msg))
-    latencia.registrar("envio_alerta", ok=bool(ok), teste=True, duracao_s=res["duracao_s"], espera_s=res["espera_s"], chars=len(msg))
-    if ok:
+    latencia.registrar("envio_alerta", ok=confirmado, teste=True, duracao_s=res["duracao_s"], espera_s=res["espera_s"], chars=len(msg))
+    if confirmado:
         marca.write_text(json.dumps({"data": agora.strftime("%Y-%m-%d"), "hora": agora.strftime("%H:%M:%S")}), encoding="utf-8")
     return res
 

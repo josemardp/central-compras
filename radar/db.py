@@ -219,6 +219,12 @@ MIGRACOES: list[tuple[int, str, str, str]] = [
         ALTER TABLE ofertas DROP COLUMN primeira_vista_em;
         """,
     ),
+    (
+        5,
+        "identidade estavel da entrega na fila (a mesma do diario de envio), da origem ao reenvio",
+        "ALTER TABLE outbox ADD COLUMN entrega TEXT;",
+        "ALTER TABLE outbox DROP COLUMN entrega;",
+    ),
 ]
 
 VERSAO_ATUAL = max(m[0] for m in MIGRACOES)

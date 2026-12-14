@@ -284,11 +284,12 @@ def processar_oferta(
     if acao == "enviar" and enviar_fn is not None:
         from . import envio
 
-        ok, info = envio.chamar(enviar_fn, msg, f"alerta:{oferta_id}:{envio.hash_texto(msg)}")
+        entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
+        ok, info = envio.chamar(enviar_fn, msg, entrega)
         modo, porque = ("real", info) if ok else ("falha", info)
         if not ok:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
-            outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora,
+            outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
                               ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
     alertas.registrar(
         con, oferta_id=oferta_id, produto=produto, loja=of.loja, vendedor=of.vendedor, cupom=cod_cupom,

@@ -116,8 +116,9 @@ def executar_ciclo(
         return 0
 
     _t = time.perf_counter()
-    # Chave por origem e conteudo: a mesma mensagem nunca e disparada duas vezes. O canal nunca derruba o ciclo.
-    ok, info = envio.chamar(enviar_fn, mensagem, f"relatorio:{origem}:{envio.hash_texto(mensagem)}")
+    # Identidade da entrega por origem e conteudo, levada ate a fila: a mesma mensagem nunca e disparada duas vezes.
+    entrega = f"relatorio:{origem}:{envio.hash_texto(mensagem)}"
+    ok, info = envio.chamar(enviar_fn, mensagem, entrega)
     try:
         from . import latencia
         latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duracao_s=round(time.perf_counter() - _t, 2), chars=len(mensagem))
@@ -125,7 +126,7 @@ def executar_ciclo(
         pass
     print(f"[ZAP] ok={ok} | {info}")
     if not ok and con is not None:
-        outbox.enfileirar(con, mensagem, origem, info)
+        outbox.enfileirar(con, mensagem, origem, info, entrega=entrega)
         if envio.e_incerto(info):
             _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
         else:

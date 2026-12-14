@@ -430,7 +430,8 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
         espera = None
     from . import envio
 
-    ok, info = envio.chamar(enviar_fn, c["mensagem"], f"candidato:{c['id']}")
+    entrega = f"candidato:{c['id']}"
+    ok, info = envio.chamar(enviar_fn, c["mensagem"], entrega)
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
@@ -442,7 +443,7 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
         modo = "real"
     else:
         reg(c, "falha_envio", f"{motivo} | {info}")
-        outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora,
+        outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
                           ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
         latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
         modo = "falha"

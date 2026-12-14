@@ -163,7 +163,8 @@ def cmd_testar_envio(args) -> int:
 
 
 def cmd_envio_reconciliar(args) -> int:
-    """Somente leitura do canal: confirma tentativas sem desfecho achando a mensagem com o id registrado. Nunca envia."""
+    """Somente leitura do canal: confirma tentativas sem desfecho achando a mensagem com o id registrado. Nunca envia.
+    A fila e atualizada a partir do diario, entao uma queda entre os dois se resolve rodando o comando de novo."""
     from .envio import DiarioIlegivel
 
     raiz = str(caminhos.RAIZ)

@@ -21,6 +21,12 @@ Diario, na pasta privada do radar, com duas testemunhas independentes:
 Uma chave pendente em QUALQUER das duas bloqueia novo disparo; so a leitura do canal (mensagem com o mesmo id, no mesmo
 destino, com o mesmo texto e aceita) a resolve. Nao ha janela de tempo: incerto continua incerto depois de 72 h. A
 compactacao preserva todas as pendencias. Linha corrompida no meio do diario ou arquivo ilegivel bloqueia o envio.
+
+S02-R2, entrega x tentativa:
+- a CHAVE e a identidade da entrega, a mesma da origem ate a fila (`relatorio:...`, `candidato:<id>`, `alerta:...`);
+- `ent_h` e o hash do conteudo sem os prefixos de reenvio e de revalidacao, que mudam com o horario;
+- cada tentativa tem o seu id de mensagem (`msg`); `chamada` marca os registros de UMA chamada (nada e herdado pelo relogio);
+- `conta_h` vincula a conta autorizada. Confirmacao de outra conta nao vale como sucesso nem libera reenvio.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from contextlib import contextmanager
 from typing import Any, Callable
@@ -56,7 +63,8 @@ ARQ_PENDENTES = "envios-pendentes.json"
 PENDENTE = frozenset({"tentativa", "enter", "incerto"})
 CONFIRMADOS = frozenset({"confirmado", "reconciliado"})
 RESOLVIDO = CONFIRMADOS | {"abortado"}
-REF_CAMPOS = ("msg", "alvo_h", "hash_texto")
+REF_CAMPOS = ("msg", "alvo_h", "hash_texto", "ent_h", "conta_h")
+FOLGA_MINIMA_S = 5.0   # com menos prazo que isso nada comeca (nada e disparado)
 _MAX_BYTES = 512_000
 _GUARDA_RESOLVIDOS_D = 30
 _RE_COD = re.compile(r"^\[(\w+)\]")
@@ -96,20 +104,47 @@ def hash_id(valor: str) -> str:
 
 # ------------------------------------------------------------------ chave da tentativa
 _CHAVE: contextvars.ContextVar[str | None] = contextvars.ContextVar("chave_envio", default=None)
+_CONTEUDO: contextvars.ContextVar[str | None] = contextvars.ContextVar("conteudo_envio", default=None)
+_CHAMADA: contextvars.ContextVar[str | None] = contextvars.ContextVar("chamada_envio", default=None)
 
 
 @contextmanager
-def chave(valor: str):
-    """Define a chave das tentativas feitas dentro do bloco (ex.: 'outbox:12'). A mesma chave nunca dispara duas vezes."""
+def chave(valor: str, conteudo: str | None = None):
+    """Define a entrega das tentativas feitas dentro do bloco (ex.: 'candidato:12'). `conteudo` e o texto base da entrega,
+    sem prefixos que mudam com o horario; sem ele vale o texto enviado. A mesma entrega nunca dispara duas vezes."""
     token = _CHAVE.set(valor)
+    token_c = _CONTEUDO.set(None if conteudo is None else hash_texto(conteudo))
     try:
         yield valor
     finally:
+        _CONTEUDO.reset(token_c)
         _CHAVE.reset(token)
 
 
 def chave_atual(texto: str) -> str:
     return _CHAVE.get() or f"texto:{hash_texto(texto)}"
+
+
+def entrega_h(texto: str) -> str:
+    return _CONTEUDO.get() or hash_texto(texto)
+
+
+@contextmanager
+def chamada():
+    """Marca os registros feitos por UMA chamada do canal. Reaproveita a marca de quem ja esta chamando."""
+    atual = _CHAMADA.get()
+    if atual:
+        yield atual
+        return
+    token = _CHAMADA.set(secrets.token_hex(8))
+    try:
+        yield _CHAMADA.get()
+    finally:
+        _CHAMADA.reset(token)
+
+
+def chamada_atual() -> str | None:
+    return _CHAMADA.get()
 
 
 # ------------------------------------------------------------------ prazo (o envio nunca consome o tempo da coleta)
@@ -247,6 +282,8 @@ def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
     ref = {k: anterior[k] for k in REF_CAMPOS if anterior.get(k) is not None} if estado != "tentativa" else {}
     ref.update({k: v for k, v in campos.items() if v is not None})
     reg = {"ts": marca_tempo(), "chave": chave_envio, "estado": estado, **ref}
+    if _CHAMADA.get():
+        reg["chamada"] = _CHAMADA.get()
     with arq.open("a", encoding="utf-8") as f:
         f.write(json.dumps(reg, ensure_ascii=False) + "\n")
         f.flush()
@@ -300,24 +337,60 @@ def pendentes() -> list[dict[str, Any]]:
     return [s for k in sorted(chaves) if (s := situacao(k))]
 
 
-def estado_desde(chave_envio: str, desde: str) -> str | None:
-    """'confirmado' se a chave foi confirmada desde `desde`; 'pendente' se ha disparo sem desfecho desde entao (ou o diario
-    nao pode ser lido); None se nada foi registrado nesse intervalo."""
+def marcar_se_pendente(chave_envio: str, esperada: str | None, estado: str, /, **campos: Any) -> bool:
+    """Grava so se a tentativa pendente ainda e a mesma que foi lida (`esperada` = sufixo do id). Leitura antiga nunca
+    resolve tentativa nova. Quem chama segura a trava de envio."""
+    atual = situacao(chave_envio)
+    if not atual or atual.get("estado") not in PENDENTE or atual.get("msg") != esperada:
+        return False
+    marcar(chave_envio, estado, **campos)
+    return True
+
+
+def mesma_entrega(reg: dict[str, Any], chave_envio: str, ent_h: str, h_texto: str | None = None) -> bool:
+    """O registro e deste conteudo? Registro da S02-R1 (sem `ent_h`): a chave 'outbox:<id>' e de um item so; nas demais
+    vale o hash do texto enviado."""
+    if reg.get("ent_h"):
+        return reg["ent_h"] == ent_h
+    return chave_envio.startswith("outbox:") or reg.get("hash_texto") in {ent_h, h_texto or ent_h}
+
+
+def _situacao_ou_nada(chave_envio: str) -> dict[str, Any] | None:
     try:
-        regs = [r for r in _ler_registros() if r.get("chave") == chave_envio and str(r.get("ts", "")) >= desde]
-        pend = _ler_pendentes().get(chave_envio)
+        return situacao(chave_envio)
     except DiarioIlegivel:
+        return None      # ilegivel: quem decide e o canal, que recusa disparar
+
+
+def tem_registro(chave_envio: str) -> bool:
+    return _situacao_ou_nada(chave_envio) is not None
+
+
+def pendente(chave_envio: str, ent_h: str | None = None) -> bool:
+    """Ha disparo sem desfecho nesta entrega (com `ent_h`, so se for deste conteudo)."""
+    s = _situacao_ou_nada(chave_envio) or {}
+    return s.get("estado") in PENDENTE and (ent_h is None or mesma_entrega(s, chave_envio, ent_h))
+
+
+def confirmada(chave_envio: str, ent_h: str) -> bool:
+    """A entrega ja foi confirmada no diario (recupera queda entre o diario e o banco, sem novo disparo)."""
+    s = _situacao_ou_nada(chave_envio) or {}
+    return s.get("estado") in CONFIRMADOS and mesma_entrega(s, chave_envio, ent_h)
+
+
+def estado_na_chamada(chave_envio: str, marca: str | None) -> str | None:
+    """'pendente' se ha disparo sem desfecho (desta chamada ou anterior, ou diario ilegivel); 'confirmado' se ESTA chamada
+    confirmou; None caso contrario."""
+    try:
+        atual = situacao(chave_envio)
+        regs = [r for r in _ler_registros() if r.get("chave") == chave_envio and marca and r.get("chamada") == marca]
+    except DiarioIlegivel:
+        return "pendente"
+    if atual and atual.get("estado") in PENDENTE:
         return "pendente"
     if regs and regs[-1].get("estado") in CONFIRMADOS:
         return "confirmado"
-    if (regs and regs[-1].get("estado") in PENDENTE) or (pend and str(pend.get("ts", "")) >= desde):
-        return "pendente"
     return None
-
-
-def houve_enter_desde(chave_envio: str, desde: str) -> bool:
-    """Compatibilidade com a S02: houve disparo sem desfecho comprovado desde `desde`."""
-    return estado_desde(chave_envio, desde) == "pendente"
 
 
 def ultimo(chave_envio: str, janela_h: float | None = None) -> dict[str, Any] | None:  # noqa: ARG001 - sem janela desde a S02-R1
@@ -329,33 +402,37 @@ def ultimo(chave_envio: str, janela_h: float | None = None) -> dict[str, Any] | 
 
 
 # ------------------------------------------------------------------ chamada segura para os consumidores
-def chamar(enviar_fn: Callable[[str], tuple[bool, str]], texto: str, chave_envio: str | None = None) -> tuple[bool, str]:
-    """Chama o canal com a chave definida e nunca levanta.
+def chamar(enviar_fn: Callable[[str], tuple[bool, str]], texto: str, chave_envio: str | None = None, *,
+           conteudo: str | None = None) -> tuple[bool, str]:
+    """Chama o canal com a entrega definida e nunca levanta. `ok` devolvido e sempre booleano.
 
     - excecao do canal: o diario decide. Confirmado nesta chamada continua confirmado (erro so na limpeza); disparo sem
       desfecho vira incerto; sem registro, e falha anterior ao envio.
-    - resultado com codigo incoerente com `ok` vira incerto: nunca confirma nem homologa entrega.
+    - retorno fora do formato, `ok` que nao e booleano ou codigo incoerente com `ok` viram incerto.
+    - falha de posse, sessao ou prazo nao apaga incerteza anterior: com disparo pendente o resultado e incerto.
     - canal sem codigo (adaptadores antigos e testes) segue a semantica booleana de sempre."""
     ch = chave_envio or chave_atual(texto)
-    inicio = marca_tempo()
-    with chave(ch):
+    with chave(ch, conteudo), chamada() as marca:
         try:
-            ok, info = enviar_fn(texto)
+            ret = enviar_fn(texto)
         except Exception as exc:  # noqa: BLE001 - o canal nao pode derrubar quem chamou
             nome = type(exc).__name__
-            st = estado_desde(ch, inicio)
+            st = estado_na_chamada(ch, marca)
             if st == "confirmado":
                 return resultado(CONFIRMADO, f"confirmado no diario; erro depois da confirmacao ({nome}) ignorado")
             if st == "pendente":
-                return resultado(INCERTO, f"excecao no canal depois do disparo ({nome}); nao repetir sem reconciliar")
+                return resultado(INCERTO, f"excecao no canal com disparo sem desfecho ({nome}); nao repetir sem reconciliar")
             cod = TEMPO if "timeout" in nome.lower() else ANTES_ENTER
             return resultado(cod, f"excecao no canal antes do envio ({nome})")
+    if not (isinstance(ret, (tuple, list)) and len(ret) == 2) or type(ret[0]) is not bool:
+        return resultado(INCERTO, "retorno invalido do canal; tratado como incerto")
+    ok, info = ret
     cod = codigo(info)
-    if cod is None:
-        return bool(ok), str(info)
-    if (cod == CONFIRMADO) != (ok is True):
-        return resultado(INCERTO, f"resultado incoerente do canal (ok={bool(ok)} com codigo {cod}); tratado como incerto")
-    return bool(ok), str(info)
+    if cod is not None and (cod == CONFIRMADO) != ok:
+        return resultado(INCERTO, f"resultado incoerente do canal (ok={ok} com codigo {cod}); tratado como incerto")
+    if not ok and cod != INCERTO and pendente(ch):
+        return resultado(INCERTO, f"ha disparo anterior sem desfecho; a falha atual ({cod or 'sem codigo'}) nao o resolve")
+    return ok, str(info)
 
 
 def desfecho_na_fila(info: Any) -> str | None:

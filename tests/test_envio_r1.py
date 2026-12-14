@@ -232,7 +232,8 @@ function wpp(o) {
            generateMessageID: async id => ({_serialized: 'true_' + id + '_3EB0ABCDEF12'}),
            getMessageById: async id => { throw new Error('nao achou'); },
            sendTextMessage: async (id, texto, opt) => { log.push('disparo'); W.enviados.push({id, texto, opt});
-                                                         o.msgs[opt.messageId] = {id: {fromMe: true, remote: {_serialized: id}}, ack: 1, type: 'chat', body: texto}; }},
+                                                         o.msgs[opt.messageId] = {id: {_serialized: opt.messageId, fromMe: true, remote: {_serialized: id}}, ack: 1, type: 'chat', body: texto};
+                                                         return {id: opt.messageId}; }},
     enviados: []};
   return W;
 }
@@ -268,7 +269,7 @@ function wpp(o) {
         self.assertEqual(out["estado"]["conta"], "550090000000@c.us")
         self.assertTrue(out["gerar"].startswith("true_90001@lid_"))
         self.assertIsNone(out["gerar_terceiro"], "nao gera id de mensagem para chat fora da identidade")
-        self.assertEqual(out["ok"], {"enviado": True})
+        self.assertEqual(out["ok"], {"enviado": True, "id": "true_90001@lid_3EB0ABCDEF12"})
         self.assertEqual(len(out["ok_enviados"]), 1)
         env = out["ok_enviados"][0]
         self.assertEqual(env["id"], "90001@lid")
