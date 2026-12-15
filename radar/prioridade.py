@@ -436,12 +436,17 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
-    latencia.registrar("envio_alerta", cid=c["id"], ok=bool(ok), duracao_s=duracao, chars=len(c["mensagem"]),
+    # S02-R5 (B6): `[duplicado]` = o conteudo ja estava no chat proprio por outra entrega; nada saiu e nao e falha do canal
+    duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
+    latencia.registrar("envio_alerta", cid=c["id"], ok=bool(ok), duplicado=duplicado or None, duracao_s=duracao, chars=len(c["mensagem"]),
                        espera_s=round(espera, 1) if espera is not None and 0 <= espera < 3600 else None,
                        criado_em=c["criado_em"], inicio_envio=inicio.strftime("%H:%M:%S"), confirmado_em=dt.datetime.now().strftime("%H:%M:%S") if ok else None)
     if ok:
         reg(c, "enviado", motivo)
         modo = "real"
+    elif duplicado:
+        reg(c, "duplicado", f"{motivo} | {info}")
+        modo = "duplicado"
     else:
         reg(c, "falha_envio", f"{motivo} | {info}")
         outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,

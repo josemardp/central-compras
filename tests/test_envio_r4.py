@@ -459,7 +459,7 @@ function wpp(o) {
            getMessageById: async id => { if (o.ler === 'demora') { await dorme(100); return null; }
                                          if (o.ler === 'outro') throw new Error('falha qualquer');
                                          throw Object.assign(new Error('nao achou'), {code: 'msg_not_found'}); },
-           getMessages: o.semGetMessages ? undefined : async (id, opt) => o.lista || [],
+           getMessages: o.semGetMessages ? undefined : async (id, opt) => ('ret' in o ? o.ret : (o.lista || [])),
            sendTextMessage: async (id, texto, opt) => { W.enviados.push({id, texto, opt}); return {id: opt.messageId}; }},
   };
   return W;
@@ -493,6 +493,9 @@ const mk = (id, fromMe, t, body, remote) => ({id: {_serialized: id, fromMe: from
   const rec = {op: 'recentes', id: LID, desde: agora - 3600, n: 50, conta: '550090000000', limite_ms: 200};
   await run('recentes', {lista: lista, locais: [mk('true_' + LID + '_EEEEEE5', true, agora, 'local'), lista[0]]}, rec);
   await run('recentes_sem_getmessages', {semGetMessages: true, locais: [mk('true_' + LID + '_EEEEEE5', true, agora, 'local')]}, rec);
+  await run('recentes_null', {ret: null}, rec);
+  await run('recentes_objeto', {ret: {erro: 'falha_api'}}, rec);
+  await run('recentes_t_nan', {lista: [mk('true_' + LID + '_FFFFFF6', true, NaN, 'CORPO A'), mk('true_' + LID + '_GGGGGG7', true, agora, 'CORPO B')]}, rec);
   await run('recentes_fora', {}, Object.assign({}, rec, {id: '551191111222@c.us'}));
   console.log(JSON.stringify(out));
   process.exit(0);
@@ -539,7 +542,14 @@ const mk = (id, fromMe, t, body, remote) => ({id: {_serialized: id, fromMe: from
 
     def test_leitura_previa_so_devolve_mensagens_desta_conta_no_chat_e_na_janela(self):
         self.assertEqual(sorted(m["id"].rsplit("_", 1)[1] for m in self.out["recentes"]), ["AAAAAA1", "EEEEEE5"])
-        self.assertEqual([m["id"].rsplit("_", 1)[1] for m in self.out["recentes_sem_getmessages"]], ["EEEEEE5"])
+
+    def test_leitura_previa_que_falha_nunca_vira_chat_vazio(self):
+        """S02-R5 (B3): sem `getMessages`, ou com resposta que nao e lista, a ponte LEVANTA (o canal nao dispara); `t` invalido
+        (NaN) nao entra na leitura."""
+        for nome in ("recentes_sem_getmessages", "recentes_null", "recentes_objeto"):
+            with self.subTest(nome):
+                self.assertEqual(self.out[nome], {"excecao": True})
+        self.assertEqual([m["id"].rsplit("_", 1)[1] for m in self.out["recentes_t_nan"]], ["GGGGGG7"])
         self.assertIsNone(self.out["recentes_fora"])
         self.assertEqual(self.out["recentes_n"], 0)
 
@@ -673,7 +683,11 @@ class LeituraPreviaTest(R4):
                 self.assertTrue(self.enviar(aba, self.TEXTO)[0])
             self.entregar_alerta(con, self.TEXTO, oferta_id=62, cid=62)
         self.assertEqual(aba.disparos(), 1)
-        self.assertEqual(self.desfechos(con), [envio.DESFECHO_DUPLICATA])
+        # S02-R5 (B6): `[duplicado]` nao e falha do canal e nao entra na fila (antes: uma linha `descartado_duplicata`)
+        self.assertEqual(self.desfechos(con), [])
+        # a mensagem ja e a prova de `candidato:61`: a outra entrega sai como duplicada, nunca como enviada nem confirmada
+        self.assertEqual([r[0] for r in con.execute("SELECT modo FROM alertas")], ["duplicado"])
+        self.assertIsNone(envio.situacao("candidato:62"))
 
     def test_mensagem_fora_da_janela_nao_bloqueia(self):
         aba = aba_padrao()

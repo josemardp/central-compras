@@ -24,7 +24,7 @@ BASE_SINTETICA = {"dreame_f10": 1994.05, "k800_pro_127v": 1199.99, "tapo_rv20_ma
                   "philco_18k": 2399.0, "elgin_18k": 2799.0, "loren_shower_6800_220v": 112.0, "agratto_12k": 1950.0, "midea_lite_12k": 2100.0,
                   "midea_ecomaster_12k": 2400.0}
 
-ROTULO = {"enviado": "ENVIADA", "selecionado_sombra": "ENVIADA (sombra)", "falha_envio": "FALHA NO WHATSAPP (guardada na fila)", "substituido": "SUBSTITUIDA",
+ROTULO = {"enviado": "ENVIADA", "selecionado_sombra": "ENVIADA (sombra)", "falha_envio": "FALHA NO WHATSAPP (guardada na fila)", "duplicado": "JA ESTAVA NO CHAT (nada reenviado)", "substituido": "SUBSTITUIDA",
           "pendente": "ADIADA (aguarda vaga)", "expirado": "DESCARTADA (expirou)", "retida_orcamento": "RETIDA (orcamento/vaga, NAO entregue)",
           "suprimido_repeticao": "DESCARTADA (repeticao)", "nao_selecionado": "DESCARTADA (pontuacao baixa)"}
 

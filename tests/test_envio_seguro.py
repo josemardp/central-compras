@@ -525,6 +525,8 @@ class DepoisDoEnterTest(Base):
         ok, info = self.enviar(aba, texto)
         # S02-R4 (decisao do Josemar: ler o chat antes de disparar): o texto igual ja esta no chat, entao nada e disparado. A
         # mensagem antiga continua sem servir de prova de um disparo novo: nao ha disparo novo e o resultado nao e confirmado.
+        # (A aba falsa gera ids curtos, fora do formato real: o canal nao aceita a mensagem como prova e devolve [duplicado]. Com id
+        # no formato real e sem outra entrega que a reivindique, a mensagem vira a prova desta entrega: LeituraPreviaTest, R4.)
         self.assertFalse(ok, info)
         self.assertEqual((envio.codigo(info), aba.disparos()), (envio.DUPLICADO, 0))
 

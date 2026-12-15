@@ -105,6 +105,7 @@ def painel(con: Any, regras: dict[str, Any], agora: Any, horas: float = 24.0) ->
         L.append(f"   fora do piloto: {r['produto']} | {r['motivo'][:110]}")
     env = [e for e in latencia.ler(horas, agora) if e.get("evento") == "envio_alerta"]
     ok = [e for e in env if e.get("ok")]
-    L.append(f"   envios de alerta: {len(ok)} ok, {len(env) - len(ok)} com falha" + (f" | ultimo: {ok[-1]['ts']} ({ok[-1].get('duracao_s')} s)" if ok else ""))
+    dup = [e for e in env if not e.get("ok") and e.get("duplicado")]     # S02-R5 (B6): ja estava no chat, nao e falha
+    L.append(f"   envios de alerta: {len(ok)} ok, {len(env) - len(ok) - len(dup)} com falha" + (f", {len(dup)} ja no chat" if dup else "") + (f" | ultimo: {ok[-1]['ts']} ({ok[-1].get('duracao_s')} s)" if ok else ""))
     L.append("   Falso positivo recorrente (2 em 24 h, ou o mesmo padrao 2 vezes)? Desligue agora: python -m radar ativacao --desligar")
     return "\n".join(L)

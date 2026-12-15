@@ -287,8 +287,10 @@ def processar_oferta(
         entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
         bloqueio = outbox.adotar_legado(con, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id)
         ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, msg, entrega)
-        modo, porque = ("real", info) if ok else ("falha", info)
-        if not ok:
+        # S02-R5 (B6): `[duplicado]` (conteudo ja no chat por outra entrega) nao e falha do canal e nao volta a fila
+        duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
+        modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
+        if not ok and not duplicado:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
             outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
                               ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))

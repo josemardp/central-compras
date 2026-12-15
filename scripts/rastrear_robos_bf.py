@@ -836,6 +836,10 @@ def montar_mensagem(
 #   desta entrega ja esta la, nao dispara (confirma por essa mensagem, se nenhuma outra entrega a reivindica; senao descarta
 #   como duplicado). Leitura indisponivel = nada enviado. Confirmacao antiga incompativel com o destino ao vivo vira
 #   `contestado` no diario, e so uma leitura ao vivo compativel a devolve a confirmada;
+# - S02-R5: a leitura previa olha TODOS os chats proprios da conta (c.us e lid) e falha (nada enviado) quando a funcao de
+#   leitura falta ou responde fora do contrato; revalidacao ao vivo grava a conta conferida (registro antigo sem conta deixa de
+#   prender a fila). Limite: entre a leitura previa e o disparo outro aparelho pode entregar o mesmo conteudo (a trava e a
+#   posse cobrem so esta maquina);
 # - os motivos nunca levam telefone, lid, titulo, nome, trecho da mensagem nem a saida do auxiliar de posse.
 WAJS_PATH = Path(r"C:\projetos\skills-pessoais\sec-relatorio-whatsapp\vendor\wppconnect-wa.js")
 ESPERA_CONFIRMACAO_S = 20.0
@@ -933,15 +937,17 @@ JS_PORTA = r"""async (a) => {
     if (!proprios().includes(a.id)) return null;
     const chat = W.whatsapp.ChatStore.get(a.id);
     if (!chat || ser(chat.id) !== a.id) return null;
-    let lista = [];
-    if (typeof W.chat.getMessages === 'function') { lista = await limite(W.chat.getMessages(a.id, {count: a.n || 50})); guarda(); }
+    // S02-R5 (B3): sem a funcao, ou resposta que nao e lista, a leitura FALHOU (nunca vira "chat vazio")
+    if (typeof W.chat.getMessages !== 'function') throw new Error('leitura do chat indisponivel');
+    const lista = await limite(W.chat.getMessages(a.id, {count: a.n || 50})); guarda();
+    if (!Array.isArray(lista)) throw new Error('leitura do chat fora do contrato');
     const locais = chat.msgs && typeof chat.msgs.getModelsArray === 'function' ? chat.msgs.getModelsArray() : [];
     const vistos = new Set(), out = [];
-    for (const m of [...(Array.isArray(lista) ? lista : []), ...locais]) {
+    for (const m of [...lista, ...(Array.isArray(locais) ? locais : [])]) {
       const id = ser(m && m.id);
       if (!id || vistos.has(id)) continue;
       vistos.add(id);
-      if (!(m.id.fromMe === true) || ser(m.id.remote) !== a.id || typeof m.t !== 'number' || m.t < (a.desde || 0)) continue;
+      if (!(m.id.fromMe === true) || ser(m.id.remote) !== a.id || !Number.isFinite(m.t) || m.t < (a.desde || 0)) continue;
       out.push({id: id, t: m.t, ack: (m.ack === undefined ? null : m.ack), body: (m.type === 'chat' ? m.body : '') || ''});
     }
     return out;
@@ -1220,9 +1226,10 @@ def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: st
                         pass
                 return (*envio.resultado(envio.INCERTO, "confirmacao anterior sem prova compativel com a conta e o destino atuais; "
                                                         "nada reenviado, conferir"), False)
-            if ant.get("estado") == envio.CONTESTADO:
+            if ant.get("estado") == envio.CONTESTADO or not ant.get("conta_h"):
+                # S02-R5 (B5): a conta foi conferida agora; a prova passa a carregar a conta (registro antigo sem `conta_h`)
                 try:
-                    envio.marcar(chave_envio, "confirmado", via="revalidado_ao_vivo", **refs_ant)
+                    envio.marcar(chave_envio, "confirmado", via="revalidado_ao_vivo", **{**refs_ant, "conta_h": conta_h})
                 except OSError:
                     return (*envio.resultado(envio.INCERTO, "confirmacao revalidada ao vivo sem registro no diario; nada reenviado"), False)
             return (*envio.resultado(envio.CONFIRMADO, lido or "ja confirmado antes esta entrega; nada reenviado"), False)
@@ -1241,9 +1248,11 @@ def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: st
             return (*envio.resultado(envio.DESTINO_AMBIGUO, "candidato fora da identidade da conta; nada foi enviado"), False)
         if _sem_tempo():
             return sem_tempo()
-        previa = _ja_no_chat(porta, alvo, chave_envio, h, ent_h, conta_h)
-        if previa is not None:
-            return previa
+        # S02-R5 (B3): a leitura previa olha TODOS os chats proprios desta conta (c.us e lid), nao so o escolhido para o disparo
+        for cid in sorted({c["id"] for c in candidatos if c.get("id") in ids}, key=lambda c: c != alvo):
+            previa = _ja_no_chat(porta, cid, chave_envio, h, ent_h, conta_h)
+            if previa is not None:
+                return previa
         if _sem_tempo():
             return sem_tempo()
         msg_id = porta.gerar_id(alvo)
@@ -1490,7 +1499,9 @@ def _revalidar_contestado(ant: dict, ids: list[str], conta_h: str) -> tuple[str,
     atual = envio.situacao(ant["chave"])
     if not atual or atual.get("estado") != envio.CONTESTADO or any(atual.get(k) != ant.get(k) for k in envio.REF_CAMPOS):
         return "incerto", "a entrega mudou durante a leitura; nada gravado nem reenviado"
-    envio.marcar(ant["chave"], "confirmado", via="revalidado_ao_vivo", **{k: ant[k] for k in envio.REF_CAMPOS if ant.get(k) is not None})
+    # S02-R5 (B5): a conta logada foi conferida agora; registro antigo sem `conta_h` passa a carregar a conta
+    envio.marcar(ant["chave"], "confirmado", via="revalidado_ao_vivo",
+                 **{**{k: ant[k] for k in envio.REF_CAMPOS if ant.get(k) is not None}, "conta_h": conta_h})
     return "confirmado", "o destino registrado voltou a ser o chat proprio desta conta; nada reenviado"
 
 

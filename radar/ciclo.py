@@ -127,15 +127,18 @@ def executar_ciclo(
     except Exception:  # noqa: BLE001 - medir nunca derruba o relatorio
         pass
     print(f"[ZAP] ok={ok} | {info}")
-    if not ok and con is not None:
+    # S02-R5 (B6): `[duplicado]` = o conteudo ja esta no chat proprio; nada saiu, mas o canal funciona: nao entra na fila, o ciclo
+    # nao conta falha e a fila e drenada como depois de um envio
+    duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
+    if duplicado:
+        _aviso(f"{rotulo}: conteudo ja estava no chat proprio; nada reenviado ({info})")
+    elif not ok and con is not None:
         outbox.enfileirar(con, mensagem, origem, info, entrega=entrega)
         if envio.e_incerto(info):
             _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
-        elif envio.codigo(info) == envio.DUPLICADO:
-            _aviso(f"{rotulo}: conteudo ja estava no chat proprio; descartado sem reenvio ({info})")
         else:
             _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
-    if ok and con is not None:
+    if (ok or duplicado) and con is not None:
         try:
             outbox.aplicar_reconciliacao(con)       # item da fila que esta mesma entrega confirmou deixa de ficar incerto
         except Exception as exc:  # noqa: BLE001
@@ -147,4 +150,4 @@ def executar_ciclo(
             _aviso(f"{rotulo}: reenvio da fila falhou ({type(exc).__name__}); itens continuam na fila")
     if con is not None:
         con.close()
-    return 0 if ok else 1
+    return 0 if ok or duplicado else 1

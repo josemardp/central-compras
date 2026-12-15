@@ -365,7 +365,8 @@ def _compactar() -> None:
     manter = []
     for r in regs:
         ult = ultimo_por[r["chave"]]
-        if r["chave"] in pend or ult.get("estado") not in RESOLVIDO:
+        # S02-R5 (B5): contestado nunca e apagado (ainda espera a leitura ao vivo); sem ele a entrega pareceria nunca enviada
+        if r["chave"] in pend or ult.get("estado") not in RESOLVIDO or ult.get("estado") == CONTESTADO:
             manter.append(r)
         elif r is ult and str(r.get("ts", "")) >= corte:
             manter.append(r)
@@ -379,7 +380,7 @@ def _compactar() -> None:
                 marcas = ",".join("?" * len(protegidas))
                 with con:
                     con.execute("DELETE FROM registros WHERE chave IN (SELECT chave FROM registros r WHERE id = "
-                                "(SELECT MAX(id) FROM registros WHERE chave = r.chave) AND estado IN ('confirmado','reconciliado','abortado','contestado') "
+                                "(SELECT MAX(id) FROM registros WHERE chave = r.chave) AND estado IN ('confirmado','reconciliado','abortado') "
                                 "AND ts < ?)" + (f" AND chave NOT IN ({marcas})" if protegidas else ""), (corte, *protegidas))
             finally:
                 con.close()
@@ -634,16 +635,28 @@ def herdar(nova: str, antiga: str, ent_h: str) -> bool:
 
 def msg_reivindicada(chave_envio: str, msg: str | None, alvo_h: str | None) -> str | None:
     """Outra entrega (outra chave) ja registrou ESTA mesma mensagem do chat (pendente ou confirmada)? Uma mensagem so prova
-    uma entrega. Copias herdadas da mesma entrega (chave antiga da fila) nao contam. Devolve a chave concorrente."""
+    uma entrega. Copias herdadas da mesma entrega (qualquer cadeia de heranca) nao contam. Devolve a chave concorrente."""
     if not msg:
         return None
     todos = _todos_registros()            # diario E testemunha SQLite (S02-R4, A5): perder o diario nao libera a mensagem
     todos += [{**v, "chave": k} for k, v in _ler_pendentes().items() if isinstance(v, dict)]
-    meus = [r for r in todos if r.get("chave") == chave_envio]
-    herdei = {r.get("herdado_de") for r in meus if r.get("herdado_de")}
+    # S02-R5 (B4): a mesma entrega pode ter passado por varias chaves (outbox:1 -> alerta: -> candidato:); todas as ligadas por
+    # heranca, em qualquer numero de saltos e nos dois sentidos, sao a mesma entrega
+    ligadas: dict[str, set[str]] = {}
+    for r in todos:
+        a, b = r.get("chave"), r.get("herdado_de")
+        if a and b:
+            ligadas.setdefault(a, set()).add(b)
+            ligadas.setdefault(b, set()).add(a)
+    mesma, fila = {chave_envio}, [chave_envio]
+    while fila:
+        for v in ligadas.get(fila.pop(), ()):
+            if v not in mesma:
+                mesma.add(v)
+                fila.append(v)
     for r in todos:
         ch = r.get("chave")
-        if ch == chave_envio or ch in herdei or r.get("herdado_de") == chave_envio:
+        if ch in mesma:
             continue
         if r.get("msg") == msg and (alvo_h is None or r.get("alvo_h") in (None, alvo_h)) and r.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
             return str(ch)

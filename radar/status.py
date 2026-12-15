@@ -71,7 +71,8 @@ def imprimir() -> int:
     print("\n-- Alertas de hoje")
     hoje = dt.datetime.now().strftime("%Y-%m-%d")
     n = {m: c for m, c in con.execute("SELECT modo, COUNT(*) FROM alertas WHERE enviado_em >= ? GROUP BY modo", (hoje,))}
-    print(f"  enviados {n.get('real', 0)} | em sombra {n.get('sombra', 0)} | falhas {n.get('falha', 0)}")
+    print(f"  enviados {n.get('real', 0)} | em sombra {n.get('sombra', 0)} | falhas {n.get('falha', 0)}"
+          + (f" | ja no chat {n['duplicado']}" if n.get("duplicado") else ""))
 
     print("\n-- Melhores ofertas vistas (ultimas 24h, por classe)")
     corte = (dt.datetime.now() - dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
