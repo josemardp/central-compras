@@ -13,14 +13,17 @@ Atualizado em 15/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 - S01 aprovada após a revisão da S01-R1.
 - S02 revisada em 13/12/2026 pelo Codex: correção necessária.
 - S02-R1, S02-R2 e S02-R3 revisadas pelo Codex (13 e 14/12/2026): correção necessária em cada uma. O código dessas etapas ficou em ramos próprios, fora da main, por decisão do Josemar (14/12): um `git pull` na operação não leva código sem revisão.
-- **S02-R4 executada em 15/12/2026 no ramo `s02-r4`, aguarda revisão independente do Codex.** Corrige os achados da S02-R3 e aplica duas decisões do Josemar: ler o chat próprio antes de cada disparo novo e descartar a cópia de item antigo repetido. Uma verificação real sem envio confirmou que o id do chat próprio termina em `_out`, o formato que o código desta main recusa. É a causa provável das falhas de envio da operação desde 13/12. Relatório e prompt de revisão em `dados/STATUS.md`.
+- **S02-R5 executada em 15/12/2026 no ramo `s02-r5`, aguarda revisão independente.** Corrige os achados B1 a B6 da revisão da S02-R4. Tudo em simulação. Relatório e prompt de revisão em `dados/STATUS.md`.
+- **S02-R4 executada e revisada em 15/12/2026 (ramo `s02-r4`): correção necessária.** Corrige os achados da S02-R3 e aplica duas decisões do Josemar: ler o chat próprio antes de cada disparo novo e descartar a cópia de item antigo repetido. Uma verificação real sem envio confirmou que o id do chat próprio termina em `_out`, o formato que o código desta main recusa. É a causa provável das falhas de envio da operação desde 13/12. Relatório e prompt de revisão em `dados/STATUS.md`.
 
 ## Pendências
 
 - [x] S01. Diagnóstico reproduzido e correção S01-R1 validada em 13/12/2026.
 - [x] S02-R1, S02-R2 e S02-R3. Executadas e revisadas (correção necessária).
 - [x] S02-R4. Executada em 15/12/2026 no ramo `s02-r4`.
-- [ ] S02-R4. Revisão independente do Codex. Não avançar para a S03.
+- [x] S02-R4. Revisão independente em 15/12/2026: correção necessária.
+- [x] S02-R5. Executada em 15/12/2026 no ramo `s02-r5`.
+- [ ] S02-R5. Revisão independente. Não avançar para a S03.
 - [ ] S03. Após aprovação da S02, corrigir a janela e a revalidação da fila.
 - [ ] S04 a S08. Implementar a busca e a decisão por alvo, revisar fontes e medir cadência.
 - [ ] S09 a S12. Ensaiar, observar em sombra, auditar, homologar por fonte e provar expansão.
