@@ -298,13 +298,23 @@ def backup(caminho: Path | None = None, motivo: str = "manual") -> Path | None:
     if not origem.exists():
         return None
     destino = _destino_unico(caminhos.backups_dir() / f"radar-{dt.datetime.now():%Y%m%d-%H%M%S}-{motivo}.db")
-    con = _conectar(origem)
-    copia = sqlite3.connect(str(destino))
     try:
-        con.backup(copia)
-    finally:
-        copia.close()
-        con.close()
+        con = _conectar(origem)
+        try:
+            copia = sqlite3.connect(str(destino))
+            try:
+                con.backup(copia)
+            finally:
+                copia.close()
+        finally:
+            con.close()
+    except BaseException:
+        # S02-R4 (A9): o nome reservado nao fica como um backup vazio ou pela metade que pareca valido
+        try:
+            destino.unlink()
+        except OSError:
+            pass
+        raise
     return destino
 
 
@@ -378,6 +388,19 @@ def _garantir_esquema(con: sqlite3.Connection) -> None:
                 except sqlite3.OperationalError as exc:
                     if "duplicate column" not in str(exc).lower():
                         raise
+    _restaurar_identidades(con)
+
+
+def _restaurar_identidades(con: sqlite3.Connection) -> None:
+    """S02-R4 (A9): coluna `entrega` recriada pelo reparo volta com as identidades guardadas na reversao (a mesma regra da
+    migracao 5: id, criacao e texto iguais). Sem a tabela de guarda, nada a fazer."""
+    if "entrega" not in _colunas(con, "outbox") or not _colunas(con, "outbox_entrega_salva"):
+        return
+    con.execute("""UPDATE outbox SET entrega = (SELECT s.entrega FROM outbox_entrega_salva s
+                       WHERE s.outbox_id = outbox.id AND s.criado_em = outbox.criado_em AND s.texto = outbox.texto)
+                   WHERE entrega IS NULL AND EXISTS (SELECT 1 FROM outbox_entrega_salva s
+                       WHERE s.outbox_id = outbox.id AND s.criado_em = outbox.criado_em AND s.texto = outbox.texto)""")
+    con.commit()
 
 
 def migrar(con: sqlite3.Connection, alvo: int | None = None) -> list[int]:

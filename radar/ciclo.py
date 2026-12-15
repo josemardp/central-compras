@@ -131,6 +131,8 @@ def executar_ciclo(
         outbox.enfileirar(con, mensagem, origem, info, entrega=entrega)
         if envio.e_incerto(info):
             _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
+        elif envio.codigo(info) == envio.DUPLICADO:
+            _aviso(f"{rotulo}: conteudo ja estava no chat proprio; descartado sem reenvio ({info})")
         else:
             _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
     if ok and con is not None:

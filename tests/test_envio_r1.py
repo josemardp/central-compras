@@ -231,7 +231,7 @@ function wpp(o) {
                MsgKey: {fromString: s => ({toString: () => s, fromMe: true, remote: {_serialized: s.split('_')[1]}})}},
     chat: {getActiveChat: () => ({id: {_serialized: o.ativo}}),
            generateMessageID: async id => ({_serialized: 'true_' + id + '_3EB0ABCDEF12'}),
-           getMessageById: async id => { throw new Error('nao achou'); },
+           getMessageById: async id => { throw Object.assign(new Error('nao achou'), {code: 'msg_not_found'}); /* como a wa-js 4.8.5: WPPError msg_not_found */ },
            sendTextMessage: async (id, texto, opt) => { log.push('disparo'); W.enviados.push({id, texto, opt});
                                                          o.msgs[opt.messageId] = {id: {_serialized: opt.messageId, fromMe: true, remote: {_serialized: id}}, ack: 1, type: 'chat', body: texto};
                                                          return {id: opt.messageId}; }},

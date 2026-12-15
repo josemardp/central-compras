@@ -152,7 +152,11 @@ class IdentidadeLegadaTest(R3):
                     else:
                         outbox.aplicar_reconciliacao(con, [])
                 self.assertEqual(aba.disparos(), 0)
-                self.assertNotIn("enviado", self.desfechos(con), "uma prova nao confirma duas entregas; ambiguo fica bloqueado")
+                # S02-R4, decisao do Josemar: a copia e descartada. Continua valendo que uma prova nao confirma duas entregas.
+                d = self.desfechos(con)
+                self.assertLessEqual(d.count("enviado"), 1, "uma prova nao confirma duas entregas")
+                if rota == "drenagem":
+                    self.assertEqual(sorted(d), ["descartado_duplicata", "enviado"])
 
     def test_dois_antigos_iguais_sem_registro_disparam_uma_vez_so(self):
         con = self.banco()
@@ -163,7 +167,8 @@ class IdentidadeLegadaTest(R3):
             outbox.drenar(con, rr.enviar_whatsapp)
             outbox.drenar(con, rr.enviar_whatsapp)
         self.assertEqual(aba.disparos(), 1)
-        self.assertEqual(sorted(self.desfechos(con)), sorted(["enviado", envio.DESFECHO_INCERTO]))
+        # S02-R4, decisao do Josemar: a copia sai como descartada (antes ficava incerta para sempre)
+        self.assertEqual(sorted(self.desfechos(con)), sorted(["enviado", envio.DESFECHO_DUPLICATA]))
 
     def test_a_mesma_mensagem_registrada_em_duas_chaves_nao_confirma_duas_entregas(self):
         con = self.banco()
@@ -603,7 +608,7 @@ function wpp(o) {
                                             return {toString: () => 'true_' + id + '_3EB0ABCDEF12'}; },
            getMessageById: async id => { await dorme(5); if (o.cai === 'ler') estado.auth = false;
                                          if (o.muda === 'ler') global.window.location = {origin: 'https://exemplo.invalid'};
-                                         if (o.remotas[id]) return o.remotas[id]; throw new Error('nao achou'); },
+                                         if (o.remotas[id]) return o.remotas[id]; throw Object.assign(new Error('nao achou'), {code: 'msg_not_found'}); /* como a wa-js 4.8.5: WPPError msg_not_found */ },
            sendTextMessage: async (id, texto, opt) => { W.enviados.push({id, texto, opt});
               if (o.atraso) { await dorme(o.atraso); W.tardias.push(opt.messageId); }
               if (o.cai === 'enviar') { await dorme(5); estado.auth = false; }

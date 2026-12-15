@@ -33,11 +33,19 @@ S02-R3, tres testemunhas independentes do mesmo registro (`marcar` grava nas tre
   durável: perder ou truncar o diario nao libera repeticao nem esquece uma confirmacao). Pendente em QUALQUER uma bloqueia;
   confirmado em qualquer uma vale como confirmado. Divergencia entre as referencias de uma mesma tentativa pendente
   (`conflito`) bloqueia e nunca e resolvida por leitura do canal: fica para revisao.
-- Limite: se as tres sumirem juntas (pasta apagada), nada local prova o passado. O envio para de ter memoria e so a leitura
-  do chat poderia revelar a mensagem; sem ela o risco de repeticao e de um unico envio por entrega perdida.
+- Limite: se as tres sumirem juntas (pasta apagada), nada local prova o passado. S02-R4: por decisao do Josemar, o canal le o
+  chat proprio antes de cada disparo novo e nao repete conteudo que ja esta la (ver `hashes_de_corpo`).
 - A linha final interrompida (queda no meio da gravacao) e reparada antes da proxima gravacao: nunca precedeu um disparo.
 - A prova de confirmacao carrega conta (`conta_h`) e destino (`alvo_h`). Registro sem conta serve de prova so quando a
   leitura do canal, naquele momento, acha a mensagem no chat da conta logada.
+
+S02-R4:
+- `contestado`: o canal, AO VIVO, achou a confirmacao antiga incompativel com o destino atual (ex.: so o lid mudou). Fica
+  registrado com a conta vista (`visto_conta_h`); nenhuma rota offline promove a entrega enquanto a conta configurada for
+  essa. Uma leitura ao vivo compativel (lid de volta) devolve a `confirmado`.
+- `[duplicado]`: o conteudo desta entrega ja esta no chat proprio por outra entrega, ou o item e copia de um item antigo da
+  fila. Nada e enviado e o item sai da fila como `descartado_duplicata` (decisao do Josemar: perder o aviso repetido).
+- As tres testemunhas sao lidas juntas em toda consulta (`_todos_registros`), inclusive conflito herdado.
 """
 
 from __future__ import annotations
@@ -66,18 +74,25 @@ DESTINO_AMBIGUO = "destino_ambiguo"
 ANTES_ENTER = "falha_antes_envio"
 POSSE = "posse_ocupada"
 INCERTO = "incerto"
-CODIGOS = (CONFIRMADO, SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, INCERTO)
-# Comprovadamente antes do disparo: a fila pode tentar de novo sem risco de duplicar.
-ANTES_DO_ENTER = frozenset({SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE})
+DUPLICADO = "duplicado"
+CODIGOS = (CONFIRMADO, SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, INCERTO, DUPLICADO)
+# Comprovadamente antes do disparo: nada saiu (DUPLICADO tambem nao dispara, mas nao deve ser repetido).
+ANTES_DO_ENTER = frozenset({SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, DUPLICADO})
 
 DESFECHO_INCERTO = "incerto_aguarda_reconciliacao"
+DESFECHO_DUPLICATA = "descartado_duplicata"
+CONTESTADO = "contestado"
+# Leitura do chat antes de disparar (S02-R4): ate quantas mensagens e de quanto tempo para tras.
+LEITURA_PREVIA_N = 50
+LEITURA_PREVIA_S = 48 * 3600
+PREFIXOS_REENVIO = ("\U0001f4ec *Reenvio*", "\U0001f504 *Alerta atrasado")
 ARQ_DIARIO = "envios.jsonl"
 ARQ_PENDENTES = "envios-pendentes.json"
 ARQ_SOMBRA = "envios.db"
 # Estados do diario. 'enter' e o registro da S02 (antes do Enter), tratado como tentativa sem referencia de mensagem.
 PENDENTE = frozenset({"tentativa", "enter", "incerto"})
 CONFIRMADOS = frozenset({"confirmado", "reconciliado"})
-RESOLVIDO = CONFIRMADOS | {"abortado"}
+RESOLVIDO = CONFIRMADOS | {"abortado", CONTESTADO}
 REF_CAMPOS = ("msg", "alvo_h", "hash_texto", "ent_h", "conta_h")
 FOLGA_MINIMA_S = 5.0   # com menos prazo que isso nada comeca (nada e disparado)
 _MAX_BYTES = 512_000
@@ -302,6 +317,21 @@ def _sombra_ler(chave_envio: str | None = None) -> list[dict[str, Any]]:
         raise DiarioIlegivel("testemunha SQLite do diario ilegivel") from exc
 
 
+def _todos_registros(chave_envio: str | None = None) -> list[dict[str, Any]]:
+    """Registros do diario E da testemunha SQLite (sem repetir o mesmo registro), para quem precisa do historico inteiro: perder
+    `envios.jsonl` nao apaga o que a testemunha duravel guarda. LEVANTA DiarioIlegivel."""
+    vistos: set[str] = set()
+    saida: list[dict[str, Any]] = []
+    for r in [*_ler_registros(), *_sombra_ler(chave_envio)]:
+        if chave_envio is not None and r.get("chave") != chave_envio:
+            continue
+        k = json.dumps(r, sort_keys=True, ensure_ascii=False)
+        if k not in vistos:
+            vistos.add(k)
+            saida.append(r)
+    return saida
+
+
 def _reparar_cauda(arq) -> None:
     """Gravacao interrompida deixa uma linha final sem quebra de linha. Se ela e um registro completo, so falta o `\\n`;
     se e fragmento, descarta (um fragmento nunca precedeu disparo: o disparo so vem depois do fsync). Sem isto, o proximo
@@ -344,10 +374,13 @@ def _compactar() -> None:
         con = _sombra()
         if con is not None:
             try:
+                # chave pendente em QUALQUER testemunha nunca e apagada (a lista pode divergir do ultimo registro)
+                protegidas = sorted(pend)
+                marcas = ",".join("?" * len(protegidas))
                 with con:
                     con.execute("DELETE FROM registros WHERE chave IN (SELECT chave FROM registros r WHERE id = "
-                                "(SELECT MAX(id) FROM registros WHERE chave = r.chave) AND estado IN ('confirmado','reconciliado','abortado') "
-                                "AND ts < ?)", (corte,))
+                                "(SELECT MAX(id) FROM registros WHERE chave = r.chave) AND estado IN ('confirmado','reconciliado','abortado','contestado') "
+                                "AND ts < ?)" + (f" AND chave NOT IN ({marcas})" if protegidas else ""), (corte, *protegidas))
             finally:
                 con.close()
     except sqlite3.Error:
@@ -387,7 +420,7 @@ def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
             raise OSError("lista de pendencias ilegivel")  # registrado no diario; o disparo nao segue
         return
     if estado in PENDENTE:
-        pend[chave_envio] = {k: reg[k] for k in ("ts", "estado", *REF_CAMPOS) if k in reg}
+        pend[chave_envio] = {k: reg[k] for k in ("ts", "estado", "conflito", *REF_CAMPOS) if k in reg}
     elif estado in RESOLVIDO:
         pend.pop(chave_envio, None)
     else:
@@ -412,8 +445,10 @@ def situacao(chave_envio: str) -> dict[str, Any] | None:
     ultimos = [r[-1] for r in (regs_a, regs_b) if r]
     pendentes_v = [u for u in ultimos if u.get("estado") in PENDENTE]
     if pend is None and not pendentes_v:
+        # contestacao ao vivo em qualquer testemunha prevalece sobre a confirmacao antiga (S02-R4, A2)
+        cont = [u for u in ultimos if u.get("estado") == CONTESTADO]
         conf = [u for u in ultimos if u.get("estado") in CONFIRMADOS]
-        return conf[0] if conf else (ultimos[0] if ultimos else None)
+        return cont[0] if cont else conf[0] if conf else (ultimos[0] if ultimos else None)
     base = dict(pendentes_v[0]) if pendentes_v else {**(pend or {})}
     if base.get("estado") not in PENDENTE:
         base["estado"] = "incerto"
@@ -428,6 +463,8 @@ def situacao(chave_envio: str) -> dict[str, Any] | None:
     for k in REF_CAMPOS:
         if len({x[k] for x in vistas if x.get(k) is not None}) > 1:
             base["conflito"] = True
+    if any(x.get("conflito") is True for x in vistas) or any(r.get("conflito") is True for r in fontes):
+        base["conflito"] = True      # conflito herdado de outra chave (S02-R4): continua bloqueado
     base["chave"] = chave_envio
     return base
 
@@ -444,6 +481,12 @@ def pendentes() -> list[dict[str, Any]]:
     # pendente no ULTIMO registro de qualquer das duas testemunhas (um pendente antigo ja resolvido nao conta)
     chaves |= {k for k, e in ultimos.items() if e in PENDENTE} | {k for k, e in sombra.items() if e in PENDENTE}
     return [s for k in sorted(chaves) if (s := situacao(k))]
+
+
+def contestados() -> list[dict[str, Any]]:
+    """Entregas cuja confirmacao foi contestada ao vivo (para a reconciliacao somente leitura reavaliar o destino)."""
+    chaves = {r["chave"] for r in _todos_registros()}
+    return [s for k in sorted(chaves) if (s := situacao(k)) and s.get("estado") == CONTESTADO]
 
 
 def marcar_se_pendente(chave_envio: str, lida: dict[str, Any] | None, estado: str, /, **campos: Any) -> bool:
@@ -493,21 +536,62 @@ def confirmada(chave_envio: str, ent_h: str, conta_h: str | None = None) -> bool
     return conta_h is None or s.get("conta_h") == conta_h
 
 
-def conta_esperada_h() -> str | None:
-    """Hash da conta autorizada na configuracao privada, ou None se nao da para saber (o canal ainda nao foi carregado)."""
-    mod = sys.modules.get("scripts.rastrear_robos_bf")
+def ler_conta_esperada(arq) -> str | None:
+    """Telefone da conta esperada (so digitos) na config privada: `conta_esperada` ou, por compatibilidade, `chat_title`
+    quando ele e um telefone. None se nao ha config valida."""
     try:
-        dig = mod.carregar_destino_config() if mod is not None else None
+        if not arq.exists():
+            return None
+        cfg = json.loads(arq.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
+    if not isinstance(cfg, dict):
+        return None
+    for chave_cfg in ("conta_esperada", "chat_title"):
+        dig = re.sub(r"\D", "", str(cfg.get(chave_cfg) or ""))
+        if 10 <= len(dig) <= 15:
+            return dig
+    return None
+
+
+def conta_esperada_h() -> str | None:
+    """Hash da conta autorizada na configuracao privada. S02-R4: le o arquivo direto, sem depender de o canal ter sido
+    importado (CLI, `radar fila`, `ativacao` e o proprio canal como __main__ chegam aqui sem ele). Se o canal ja foi carregado,
+    vale o caminho que ele usa (o mesmo arquivo; nos testes, o simulado)."""
+    mod = sys.modules.get("scripts.rastrear_robos_bf") or sys.modules.get("__main__")
+    arq = getattr(mod, "CONFIG_PATH", None) if mod is not None and hasattr(mod, "carregar_destino_config") else None
+    dig = ler_conta_esperada(arq if arq is not None else caminhos.config_conta_zap())
     return hash_id(dig) if dig else None
 
 
 def sem_saldo(info: Any) -> bool:
-    """O prazo do ciclo acabou (resultado de tempo com o saldo abaixo da folga minima, mesmo que o tempo tenha acabado DENTRO do
-    canal): nao foi tentativa de entrega e nao gasta o contador do item."""
+    """O prazo do ciclo acabou: resultado de espera (tempo, posse, trava ou sessao) com o saldo abaixo da folga minima, mesmo
+    que o tempo tenha acabado DENTRO do canal. Nada saiu, nao foi tentativa de entrega e nao gasta o contador do item."""
     r = restante()
-    return codigo(info) == TEMPO and r is not None and r < FOLGA_MINIMA_S
+    return codigo(info) in (TEMPO, POSSE, SESSAO) and r is not None and r < FOLGA_MINIMA_S
+
+
+def hashes_de_corpo(corpo: str) -> set[str]:
+    """Assinaturas com que um texto do chat pode corresponder a uma entrega: o texto inteiro e, se ele comeca com o rotulo de
+    reenvio ou de alerta revalidado, o conteudo depois do rotulo."""
+    hs = {hash_texto(corpo)}
+    txt = str(corpo)
+    if txt.startswith(PREFIXOS_REENVIO) and "\n\n" in txt:
+        hs.add(hash_texto(txt.split("\n\n", 1)[1]))
+    return hs
+
+
+def confirmada_offline(reg: dict[str, Any] | None, chave_envio: str, ent_h: str, conta_h: str | None) -> bool:
+    """Rotas sem leitura do canal (fila, CLI, recuperacao com aba ocupada): a entrega esta confirmada com prova compativel? Uma
+    confirmacao contestada ao vivo por esta mesma conta (ex.: lid trocado) nunca e promovida offline (S02-R4, A2)."""
+    if not reg or reg.get("conflito") or not mesma_entrega(reg, chave_envio, ent_h):
+        return False
+    if reg.get("estado") == CONTESTADO:
+        if not conta_h or reg.get("visto_conta_h") in (None, conta_h):
+            return False
+    elif reg.get("estado") not in CONFIRMADOS:
+        return False
+    return prova_compativel(reg, conta_h)
 
 
 def prova_compativel(reg: dict[str, Any] | None, conta_h: str | None, alvos_h: set[str] | None = None) -> bool:
@@ -531,14 +615,20 @@ def herdar(nova: str, antiga: str, ent_h: str) -> bool:
         a, n = situacao(antiga), situacao(nova)
     except DiarioIlegivel:
         return False
-    if not a or a.get("estado") not in PENDENTE | CONFIRMADOS:
+    if not a or a.get("estado") not in PENDENTE | CONFIRMADOS | {CONTESTADO}:
         return False
     a_pend = a["estado"] in PENDENTE
-    if n and (n.get("estado") in PENDENTE or (n.get("estado") in CONFIRMADOS and not a_pend)):
+    if n and (n.get("estado") in PENDENTE or (n.get("estado") in CONFIRMADOS | {CONTESTADO} and not a_pend)):
         return False
     ref = {k: a[k] for k in REF_CAMPOS if a.get(k) is not None}
     ref["ent_h"] = ent_h
-    marcar(nova, "incerto" if a_pend else "confirmado", via="herdado", herdado_de=antiga, **ref)
+    extra: dict[str, Any] = {}
+    if a.get("conflito"):
+        extra["conflito"] = True          # a divergencia da chave antiga continua bloqueando a nova (S02-R4, A5)
+    if a["estado"] == CONTESTADO and a.get("visto_conta_h"):
+        extra["visto_conta_h"] = a["visto_conta_h"]
+    estado = "incerto" if a_pend else (CONTESTADO if a["estado"] == CONTESTADO else "confirmado")
+    marcar(nova, estado, via="herdado", herdado_de=antiga, **extra, **ref)
     return True
 
 
@@ -547,13 +637,15 @@ def msg_reivindicada(chave_envio: str, msg: str | None, alvo_h: str | None) -> s
     uma entrega. Copias herdadas da mesma entrega (chave antiga da fila) nao contam. Devolve a chave concorrente."""
     if not msg:
         return None
-    meus = [r for r in _ler_registros() if r.get("chave") == chave_envio]
+    todos = _todos_registros()            # diario E testemunha SQLite (S02-R4, A5): perder o diario nao libera a mensagem
+    todos += [{**v, "chave": k} for k, v in _ler_pendentes().items() if isinstance(v, dict)]
+    meus = [r for r in todos if r.get("chave") == chave_envio]
     herdei = {r.get("herdado_de") for r in meus if r.get("herdado_de")}
-    for r in _ler_registros():
+    for r in todos:
         ch = r.get("chave")
         if ch == chave_envio or ch in herdei or r.get("herdado_de") == chave_envio:
             continue
-        if r.get("msg") == msg and (alvo_h is None or r.get("alvo_h") in (None, alvo_h)) and r.get("estado") in PENDENTE | CONFIRMADOS:
+        if r.get("msg") == msg and (alvo_h is None or r.get("alvo_h") in (None, alvo_h)) and r.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
             return str(ch)
     return None
 
@@ -581,7 +673,7 @@ def estado_na_chamada(chave_envio: str, marca: str | None) -> str | None:
     confirmou; None caso contrario."""
     try:
         atual = situacao(chave_envio)
-        regs = [r for r in _ler_registros() if r.get("chave") == chave_envio and marca and r.get("chamada") == marca]
+        regs = [r for r in _todos_registros(chave_envio) if marca and r.get("chamada") == marca] if marca else []
     except DiarioIlegivel:
         return "pendente"
     if atual and atual.get("estado") in PENDENTE:
@@ -634,5 +726,7 @@ def chamar(enviar_fn: Callable[[str], tuple[bool, str]], texto: str, chave_envio
 
 
 def desfecho_na_fila(info: Any) -> str | None:
-    """Desfecho com que um item entra ou fica na fila: incerto nao fica pendente."""
-    return DESFECHO_INCERTO if e_incerto(info) else None
+    """Desfecho com que um item entra ou fica na fila: incerto nao fica pendente; duplicado sai como descartado."""
+    if e_incerto(info):
+        return DESFECHO_INCERTO
+    return DESFECHO_DUPLICATA if codigo(info) == DUPLICADO else None

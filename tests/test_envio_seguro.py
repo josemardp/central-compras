@@ -97,6 +97,10 @@ class AbaFalsa:
             return f"true_{a['id']}_G{self._seq:06d}AB{self.sufixo_id}"
         if op == "enviar":
             return self._enviar(a)
+        if op == "recentes":            # S02-R4: leitura do chat proprio antes do disparo (so le; nao mexe nos acks)
+            self.acoes["recentes"] += 1
+            return [{"id": m["id"], "t": m["t"], "ack": m["acks"][0], "body": m["body"]}
+                    for m in self.chats.get(a["id"], {}).get("msgs", []) if m["fromMe"] and m["t"] >= a.get("desde", 0)][-a.get("n", 50):]
         if op == "msg":
             if self.falha_ao_ler_depois_do_enter and self.disparos():
                 raise TimeoutError("Timeout 30000ms exceeded (simulado)")
@@ -519,7 +523,10 @@ class DepoisDoEnterTest(Base):
         aba.mensagem(LID, texto, ack=3)      # ja estava no chat antes do Enter
         aba.enter_envia = False
         ok, info = self.enviar(aba, texto)
-        self.assertEqual(envio.codigo(info), envio.INCERTO)
+        # S02-R4 (decisao do Josemar: ler o chat antes de disparar): o texto igual ja esta no chat, entao nada e disparado. A
+        # mensagem antiga continua sem servir de prova de um disparo novo: nao ha disparo novo e o resultado nao e confirmado.
+        self.assertFalse(ok, info)
+        self.assertEqual((envio.codigo(info), aba.disparos()), (envio.DUPLICADO, 0))
 
     def test_ultima_mensagem_de_outra_pessoa_nao_confirma(self):
         aba = aba_padrao()

@@ -16,6 +16,12 @@ def privado_dir() -> Path:
     return base
 
 
+def config_conta_zap() -> Path:
+    """Config privada do canal do WhatsApp (conta esperada). O mesmo arquivo que `scripts/rastrear_robos_bf.py` le; fica aqui
+    para o radar saber a conta sem importar o canal (S02-R4)."""
+    return Path.home() / ".central-compras" / "dados-privados" / "rastreador-robos" / "config.json"
+
+
 def radar_dir() -> Path:
     d = privado_dir() / "radar"
     d.mkdir(parents=True, exist_ok=True)
