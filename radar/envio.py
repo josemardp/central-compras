@@ -610,8 +610,8 @@ def prova_compativel(reg: dict[str, Any] | None, conta_h: str | None, alvos_h: s
 
 
 def herdar(nova: str, antiga: str, ent_h: str) -> bool:
-    """Copia para a chave `nova` a prova (pendente ou confirmada) da chave `antiga`, sem apagar a original. Nunca enfraquece
-    o que `nova` ja tem. Usada na adocao de itens da fila antigos pela identidade da origem."""
+    """Copia para a chave `nova` a prova (pendente ou confirmada) da chave `antiga`, sem apagar a original. Nunca toca o que
+    `nova` ja tem de disparo. Usada na adocao de itens da fila antigos pela identidade da origem."""
     try:
         a, n = situacao(antiga), situacao(nova)
     except DiarioIlegivel:
@@ -619,7 +619,9 @@ def herdar(nova: str, antiga: str, ent_h: str) -> bool:
     if not a or a.get("estado") not in PENDENTE | CONFIRMADOS | {CONTESTADO}:
         return False
     a_pend = a["estado"] in PENDENTE
-    if n and (n.get("estado") in PENDENTE or (n.get("estado") in CONFIRMADOS | {CONTESTADO} and not a_pend)):
+    # S02-R6 (C2): a chave nova que ja tem disparo registrado (pendente, confirmado ou contestado) nunca e sobrescrita; antes
+    # uma prova pendente de outra chave substituia uma confirmacao
+    if n and n.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
         return False
     ref = {k: a[k] for k in REF_CAMPOS if a.get(k) is not None}
     ref["ent_h"] = ent_h

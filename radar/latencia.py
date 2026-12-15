@@ -127,7 +127,9 @@ def analisar(con, horas: float = 24.0, agora: dt.datetime | None = None, cfg_fon
     out["criacao_ate_confirmacao_s"] = {**resumo_estat(ponta), "medido": bool(ponta)}
     na_fila = [r["na_fila_s"] for r in reg if r.get("evento") == "envio_fila" and r.get("ok") and r.get("na_fila_s") is not None]
     out["tempo_na_fila_s"] = {**resumo_estat(na_fila), "medido": bool(na_fila)}
-    out["envios_com_falha"] = sum(1 for r in reg if r.get("evento") in ("envio_alerta", "envio_relatorio", "envio_fila") and not r.get("ok"))
+    # S02-R6 (M1): `[duplicado]` (o conteudo ja estava no chat; nada saiu) nao e falha do canal
+    out["envios_com_falha"] = sum(1 for r in reg if r.get("evento") in ("envio_alerta", "envio_relatorio", "envio_fila") and not r.get("ok")
+                                  and not r.get("duplicado"))
     out["teste_de_entrega"] = [r for r in reg if r.get("evento") == "teste_entrega"][-1:] or None
 
     # cobertura x intervalo e chance de ler promocao curta (MEDIDO: telemetria e horarios reais dos ciclos)

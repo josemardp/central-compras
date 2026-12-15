@@ -394,7 +394,12 @@ def despachar(
         n_crit_ciclo += 1 if critica else 0
         n_ciclo += 0 if critica else 1
         selecionados.append(c)
-        _entregar(con, c, orc, real, enviar_fn, regras, agora, reg)
+        if _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) == "duplicado":
+            # S02-R6 (M2): nada saiu (o conteudo ja estava no chat); a vaga volta para o proximo candidato desta varredura
+            usados[orc] -= 1
+            n_crit_ciclo -= 1 if critica else 0
+            n_ciclo -= 0 if critica else 1
+            selecionados.pop()
 
     for c in restantes:  # marca quem esta esperando vaga: se vencer, vira `retida_orcamento` (visivel), nao `expirado` (silencioso)
         con.execute("UPDATE candidatos_alerta SET motivo='aguardando vaga no proximo ciclo' WHERE id=? AND estado='pendente'", (c["id"],))
@@ -414,14 +419,15 @@ def despachar(
     return decisoes
 
 
-def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
+def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
+    """Entrega um candidato selecionado. Devolve o modo registrado: 'sombra', 'real', 'duplicado' ou 'falha'."""
     motivo = f"orcamento:{orc}"
     loja_c, vend_c = _loja_e_vendedor(con, c)
     if not real:
         reg(c, "selecionado_sombra", motivo + " (sombra: nada enviado)")
         alertas.registrar(con, oferta_id=c["oferta_id"], produto=c["produto"], loja=loja_c, vendedor=vend_c, cupom=c["cupom"], preco=c["preco_final"],
                           url=c["url"], classe=c["classe"], status=c["status_cupom"] or "", modo="sombra", detalhe=f"{motivo} | prioridade {c['score']:.0f}", agora=agora)
-        return
+        return "sombra"
     inicio = dt.datetime.now()
     _t = time.perf_counter()
     try:
@@ -455,6 +461,7 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> None:
         modo = "falha"
     alertas.registrar(con, oferta_id=c["oferta_id"], produto=c["produto"], loja=loja_c, vendedor=vend_c, cupom=c["cupom"], preco=c["preco_final"],
                       url=c["url"], classe=c["classe"], status=c["status_cupom"] or "", modo=modo, detalhe=f"{motivo} | {info if not ok else 'enviado'}", agora=agora)
+    return modo
 
 
 def retidas(con: sqlite3.Connection, agora: dt.datetime | None = None, horas: float = 24.0) -> list[sqlite3.Row]:

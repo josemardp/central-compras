@@ -1116,7 +1116,9 @@ def _ja_no_chat(porta, alvo: str, chave_envio: str, h: str, ent_h: str, conta_h:
     """Leitura do chat proprio antes de um disparo novo (S02-R4, decisao do Josemar). O conteudo desta entrega ja esta la?
     - mensagem desta conta com o mesmo conteudo (inteiro ou depois do rotulo de reenvio), nao reivindicada por outra entrega:
       vira a prova desta entrega (confirmada com aceite, sem aceite fica incerta) e nada e disparado;
-    - o mesmo conteudo ja reivindicado por outra entrega: `[duplicado]`, nada e disparado (perder o aviso repetido);
+    - o mesmo conteudo ja reivindicado por outra entrega (ou com id fora do formato), com aceite do servico: `[duplicado]`,
+      nada e disparado (perder o aviso repetido); sem aceite: `[incerto]`, nada e disparado e nada e descartado (S02-R6, C4);
+    - mensagem com erro no servico (`ack` negativo) nao saiu: e ignorada;
     - leitura fora do contrato ou indisponivel: nada e disparado (sessao), pode tentar de novo.
     None: nada igual no chat, segue para o disparo."""
     desde = int(time.time() - envio.LEITURA_PREVIA_S)
@@ -1127,12 +1129,18 @@ def _ja_no_chat(porta, alvo: str, chave_envio: str, h: str, ent_h: str, conta_h:
     for m in reversed(lista):
         if not isinstance(m, dict) or not isinstance(m.get("body"), str) or not ({h, ent_h} & envio.hashes_de_corpo(m["body"])):
             continue
+        ack = m.get("ack")
+        if isinstance(ack, int) and not isinstance(ack, bool) and ack < 0:
+            continue                      # S02-R6 (C4): erro no servico, a mensagem nao saiu; nao e prova de nada
+        aceita = isinstance(ack, int) and not isinstance(ack, bool) and ack >= 1
         suf = _sufixo(m.get("id"), alvo)
         if not suf or envio.msg_reivindicada(chave_envio, suf, alvo_h):
-            return (*envio.resultado(envio.DUPLICADO, "o mesmo conteudo ja esta no chat proprio por outra entrega; nada foi enviado"), False)
-        ack = m.get("ack")
+            if aceita:
+                return (*envio.resultado(envio.DUPLICADO, "o mesmo conteudo ja esta no chat proprio por outra entrega; nada foi enviado"), False)
+            # S02-R6 (C4): sem aceite do servico nao da para dizer que o conteudo saiu; nao descarta, espera a conferencia
+            return (*envio.resultado(envio.INCERTO, "o mesmo conteudo esta no chat proprio sem aceite do servico e nao e desta "
+                                                    "entrega; nada foi enviado, conferir"), False)
         ref = {"msg": suf, "alvo_h": alvo_h, "hash_texto": envio.hash_texto(m["body"]), "ent_h": ent_h, "conta_h": conta_h}
-        aceita = isinstance(ack, int) and not isinstance(ack, bool) and ack >= 1
         try:
             envio.marcar(chave_envio, "confirmado" if aceita else "incerto", via="leitura_previa", ack=ack, **ref)
         except OSError:

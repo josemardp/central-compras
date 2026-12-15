@@ -27,6 +27,11 @@ S02-R5 (parecer da S02-R4): (1) a prova e contada entre TODOS os itens da mesma 
 chaves equivalentes) antes de escolher o dono: quem tem a prova nunca e descartado, prova herdada nunca sobrescreve outra, duas
 provas distintas bloqueiam e item ja encerrado nao disputa a vez; copia descartada nao volta a ser enviada. (2) a equivalencia
 `alerta:`/`candidato:` consulta o diario mesmo sem item na fila. (3) `[duplicado]` reaproveita o item descartado.
+S02-R6 (parecer da S02-R5): (1) `_organizar` primeiro so LE e conta as provas distintas (inclusive sem item antigo e entre
+chaves equivalentes); duas ou mais bloqueiam sem gravar nada. (2) a prova passa para a entrega ANTES de qualquer outra
+gravacao e e relida; erro no diario bloqueia sem mudar identidade nem descartar. (3) o item ja enviado e, depois dele, quem
+detinha a prova respondem pela entrega: nunca dois enviados com uma prova. (4) item descartado como copia so absorve um novo
+`[duplicado]`; falha comum ou `[incerto]` da mesma entrega volta a ser item vivo da fila.
 """
 
 from __future__ import annotations
@@ -62,9 +67,11 @@ def enfileirar(
         ttl_min = TTL_ALERTA_MIN if tipo == "alerta" else TTL_RELATORIO_H * 60
     desfecho = envio.desfecho_na_fila(erro)
     if entrega:   # a mesma entrega nao vira um segundo item (o relatorio repetido nao duplica a fila)
-        # S02-R5 (B6): a copia ja descartada tambem conta; `[duplicado]` repetido nao multiplica linhas
+        # S02-R5 (B6): a copia ja descartada tambem conta, mas so para um novo `[duplicado]` (S02-R6, C3): falha comum ou
+        # `[incerto]` da mesma entrega nunca e engolida pela linha descartada
+        absorve = envio.DESFECHO_DUPLICATA if desfecho == envio.DESFECHO_DUPLICATA else envio.DESFECHO_INCERTO
         ant = con.execute("SELECT id, desfecho FROM outbox WHERE entrega = ? AND texto = ? AND (desfecho IS NULL OR desfecho IN (?, ?, 'enviado')) "
-                          "ORDER BY id LIMIT 1", (entrega, texto, envio.DESFECHO_INCERTO, envio.DESFECHO_DUPLICATA)).fetchone()
+                          "ORDER BY id LIMIT 1", (entrega, texto, envio.DESFECHO_INCERTO, absorve)).fetchone()
         if ant:
             if desfecho and ant["desfecho"] is None:
                 # S02-R4 (A7): so grava se o item continua como foi lido; outra execucao pode ter confirmado no meio
@@ -208,6 +215,41 @@ def _promover(con: sqlite3.Connection, oid: int, de: str | None) -> bool:
 _VIGENTE = "(desfecho IS NULL OR desfecho IN (?, 'enviado') OR enviado_em IS NOT NULL)"
 
 
+def _identidade(chave: str, reg: dict[str, Any]) -> str:
+    """Identidade da prova de um registro com disparo: a mensagem, quando registrada; sem ela, a origem da cadeia de heranca
+    (S02-R6, C2): a mesma prova copiada para varias chaves continua sendo UMA prova. Registro escrito a partir de um item
+    antigo da fila (`item_fila`) e a prova desse item."""
+    if reg.get("msg"):
+        return f"msg:{reg['msg']}"
+    vistos = {chave}
+    while True:
+        if reg.get("item_fila") is not None:
+            return f"item:{reg['item_fila']}"
+        ant = reg.get("herdado_de")
+        if not ant or ant in vistos or len(vistos) > 20:
+            return f"chave:{chave}"
+        anterior = envio.situacao(ant)
+        if not anterior:
+            return f"chave:{ant}"
+        vistos.add(ant)
+        chave, reg = ant, anterior
+
+
+def _prova_no_diario(chave: str, ent_h: str) -> str | None:
+    """Identidade da prova que o diario guarda para `chave` (disparo pendente, confirmado ou contestado deste conteudo). None
+    sem disparo. LEVANTA DiarioIlegivel."""
+    reg = envio.situacao(chave)
+    if not reg or reg.get("estado") not in _TEM_DISPARO or not envio.mesma_entrega(reg, chave, ent_h):
+        return None
+    return _identidade(chave, reg)
+
+
+def _original(chave: str) -> bool:
+    """O registro de `chave` e da propria chave (nao foi copiado de outra)? LEVANTA DiarioIlegivel."""
+    reg = envio.situacao(chave) or {}
+    return not reg.get("herdado_de")
+
+
 def _grupo_legado(con: sqlite3.Connection, texto: str, tipo: str, origem: str, oferta_id: int | None) -> list[sqlite3.Row]:
     """Itens antigos (sem identidade) com este conteudo que ainda contam: pendentes, incertos ou enviados. Item ja encerrado
     (vencido, esgotado, descartado) nao disputa a entrega (S02-R5, B1)."""
@@ -226,7 +268,7 @@ def _adotados(con: sqlite3.Connection, texto: str, tipo: str, origem: str | None
 
 
 def _prova_do_item(row: sqlite3.Row) -> str | None:
-    """O que o proprio item antigo diz: 'confirmado', 'pendente' ou None."""
+    """O que o proprio item diz: 'confirmado', 'pendente' ou None."""
     if row["enviado_em"] is not None or row["desfecho"] == "enviado":
         return "confirmado"
     if row["desfecho"] == envio.DESFECHO_INCERTO:
@@ -234,19 +276,8 @@ def _prova_do_item(row: sqlite3.Row) -> str | None:
     return None
 
 
-def _prova_no_diario(chave: str, ent_h: str) -> str | None:
-    """Identidade da prova que o diario guarda para `chave` (disparo pendente, confirmado ou contestado deste conteudo): a
-    mensagem registrada ou, sem ela, a propria chave. None sem disparo. LEVANTA DiarioIlegivel."""
-    reg = envio.situacao(chave)
-    if not reg or reg.get("estado") not in _TEM_DISPARO or not envio.mesma_entrega(reg, chave, ent_h):
-        return None
-    return f"msg:{reg['msg']}" if reg.get("msg") else f"chave:{chave}"
-
-
-def _prova_legado(row: sqlite3.Row, ent_h: str) -> str | None:
-    """Prova PROPRIA do item antigo: registro com a chave da fila da S02-R1 (`outbox:<id>`) ou o proprio item enviado/incerto."""
-    p = _prova_no_diario(f"outbox:{row['id']}", ent_h)
-    return p or (f"item:{row['id']}" if _prova_do_item(row) else None)
+def _enviado(row: sqlite3.Row) -> bool:
+    return row["enviado_em"] is not None or row["desfecho"] == "enviado"
 
 
 def _descartar_copia(con: sqlite3.Connection, oid: int, motivo: str) -> None:
@@ -261,111 +292,93 @@ def _bloquear(con: sqlite3.Connection, oid: int, motivo: str) -> None:
     con.commit()
 
 
-def _herdar_prova(row: sqlite3.Row, entrega: str, ent_h: str, texto: str) -> None:  # noqa: ARG001
-    prova = _prova_do_item(row)
-    try:
-        if envio.herdar(entrega, f"outbox:{row['id']}", ent_h):
-            return
-        if envio.tem_registro(entrega):
-            return
-        if prova == "confirmado":
-            envio.marcar(entrega, "confirmado", via="fila_antiga", ent_h=ent_h, hash_texto=ent_h)
-        elif prova == "pendente":
-            envio.marcar(entrega, "incerto", via="fila_antiga", ent_h=ent_h, hash_texto=ent_h, motivo="item antigo da fila sem referencia da mensagem")
-    except (envio.DiarioIlegivel, OSError):
-        pass
-
-
-def _unificar_equivalentes(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
-                           oferta_id: int | None) -> None:
-    """Chaves equivalentes (ex.: `alerta:` contra `candidato:`) sao a mesma entrega que `chave`: a prova delas passa para `chave`
-    antes de qualquer disparo, venha do DIARIO (mesmo sem item na fila: queda antes de enfileirar, entrega direta; S02-R5, B2) ou
-    do item adotado; item sem disparo nenhum passa a usar `chave` (S02-R4, A3)."""
-    ent_h = envio.hash_texto(texto)
-    outras = [c for c in _equivalentes(con, tipo, texto, origem, oferta_id) if c != chave]
-    for k2 in outras:
-        try:
-            if _prova_no_diario(k2, ent_h):
-                envio.herdar(chave, k2, ent_h)
-        except envio.DiarioIlegivel:
-            continue                      # o canal recusa disparar com o diario ilegivel
-    for r in _adotados(con, texto, tipo, origem, oferta_id, outras):
-        k2 = r["entrega"]
-        try:
-            com_disparo = _prova_no_diario(k2, ent_h)
-        except envio.DiarioIlegivel:
-            continue
-        if com_disparo:
-            continue                      # ja herdado acima
-        if _prova_do_item(r):
-            _herdar_prova(r, chave, ent_h, texto)
-        else:
-            con.execute("UPDATE outbox SET entrega=? WHERE id=? AND entrega=? AND enviado_em IS NULL AND desfecho IS NULL", (chave, r["id"], k2))
-            con.commit()
-
-
-def _dono_adotado(adot: list[sqlite3.Row], ent_h: str) -> int | None:
-    """Entre itens ja adotados da mesma entrega, responde por ela o que tem disparo (no proprio item ou no diario da sua chave);
-    sem nenhum, o mais antigo."""
-    for r in adot:
-        try:
-            if _prova_do_item(r) or _prova_no_diario(r["entrega"], ent_h):
-                return r["id"]
-        except envio.DiarioIlegivel:
-            return r["id"]
-    return adot[0]["id"] if adot else None
-
-
-_COPIA = "copia de item antigo repetido; a entrega pertence ao item com a prova (ou ao mais antigo), nada enviado"
+_COPIA = "copia de item repetido; a entrega pertence ao item com a prova (ou ao mais antigo), nada enviado"
 _AMBIGUA = "itens repetidos com mais de uma prova; identidade ambigua, nada reenviado"
+_SEM_DIARIO = "diario de envio indisponivel ao passar a prova para a entrega; nada gravado, nada enviado"
+
+
+def _levantar(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
+              oferta_id: int | None) -> dict[str, Any]:
+    """Fase de LEITURA de `_organizar` (nada e gravado): itens e provas da entrega. LEVANTA DiarioIlegivel."""
+    ent_h = envio.hash_texto(texto)
+    chaves = list(dict.fromkeys([chave, *_equivalentes(con, tipo, texto, origem, oferta_id)]))
+    no_diario = {k: _prova_no_diario(k, ent_h) for k in chaves}
+    itens: list[dict[str, Any]] = []
+    for r in _adotados(con, texto, tipo, origem, oferta_id, chaves):
+        p = no_diario.get(r["entrega"]) if r["entrega"] in no_diario else _prova_no_diario(r["entrega"], ent_h)
+        fonte = ("chave", r["entrega"]) if p else None
+        original = bool(p) and _original(r["entrega"])
+        if not p and _prova_do_item(r):
+            p, fonte, original = f"item:{r['id']}", ("item", r), True
+        itens.append({"row": r, "adotado": True, "prova": p, "fonte": fonte, "original": original})
+    for r in _grupo_legado(con, texto, tipo, origem, oferta_id):
+        propria = f"outbox:{r['id']}"
+        p = _prova_no_diario(propria, ent_h)
+        fonte = ("chave", propria) if p else None
+        if not p and _prova_do_item(r):
+            p, fonte = f"item:{r['id']}", ("item", r)
+        itens.append({"row": r, "adotado": False, "prova": p, "fonte": fonte, "original": bool(p)})
+    provas = {p for p in no_diario.values() if p} | {i["prova"] for i in itens if i["prova"]}
+    return {"ent_h": ent_h, "chaves": chaves, "no_diario": no_diario, "itens": itens, "provas": provas}
+
+
+def _passar_prova(chave: str, prova: str, lev: dict[str, Any]) -> bool:
+    """Garante que `chave` guarda `prova` no diario, copiando-a de onde ela esta. So devolve True se, RELIDA, a chave mostra
+    exatamente essa prova (S02-R6, C1: queda ou erro no meio nunca deixa a entrega sem a prova)."""
+    ent_h = lev["ent_h"]
+    try:
+        if _prova_no_diario(chave, ent_h) == prova:
+            return True
+        fonte = next((("chave", k) for k, p in lev["no_diario"].items() if p == prova and k != chave), None) \
+            or next((i["fonte"] for i in lev["itens"] if i["prova"] == prova and i["fonte"]), None)
+        if fonte is None:
+            return False
+        if fonte[0] == "chave":
+            envio.herdar(chave, fonte[1], ent_h)
+        else:
+            r = fonte[1]
+            estado = "confirmado" if _prova_do_item(r) == "confirmado" else "incerto"
+            envio.marcar(chave, estado, via="fila_antiga", item_fila=int(r["id"]), ent_h=ent_h, hash_texto=ent_h,
+                         motivo=None if estado == "confirmado" else "item antigo da fila sem referencia da mensagem")
+        return _prova_no_diario(chave, ent_h) == prova
+    except (envio.DiarioIlegivel, OSError):
+        return False
 
 
 def _organizar(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
                oferta_id: int | None) -> tuple[int | None, tuple[bool, str] | None]:
-    """Uma entrega, um dono (decisao do Josemar, S02-R4; regras da S02-R5, B1). Junta os itens ja adotados por chaves
-    equivalentes, o diario dessas chaves e os itens antigos sem identidade, e conta as provas DISTINTAS entre todos:
-    - duas ou mais: identidade ambigua; os itens antigos com prova ficam incertos, as copias sem prova saem, nada e herdado;
-    - uma: quem a tem e o dono (item antigo adota a chave e herda a prova; se a prova ja esta na chave, o item ja adotado ou, sem
-      ele, o antigo mais velho representa a entrega); os demais sem prova saem como `descartado_duplicata`;
-    - nenhuma: o item ja adotado (ou o antigo mais velho) segue; os demais saem.
+    """Uma entrega, um dono (decisao do Josemar, S02-R4; regras da S02-R5 e da S02-R6). Primeiro LE tudo, sem gravar nada:
+    os itens ja adotados por chaves equivalentes, os itens antigos sem identidade e o diario de todas essas chaves, e conta
+    as provas DISTINTAS (a mesma mensagem, ou a mesma prova copiada de chave em chave, conta uma vez):
+    - duas ou mais: identidade ambigua; nada e herdado, nenhum item muda de identidade nem e descartado, os pendentes ficam
+      incertos (conferencia manual);
+    - uma ou nenhuma: o dono e, nesta ordem, o item ja enviado, o que detinha a prova antes de qualquer copia, o que a tem por
+      copia, o ja adotado e o mais antigo. A prova passa para `chave` ANTES de qualquer outra gravacao e e relida (erro no
+      diario: bloqueia sem gravar nada); depois as copias saem como `descartado_duplicata` e, por ultimo, o dono passa a
+      usar `chave`.
     Devolve (id do dono ou None, bloqueio)."""
-    ent_h = envio.hash_texto(texto)
-    _unificar_equivalentes(con, chave, texto, tipo, origem, oferta_id)
-    adot = _adotados(con, texto, tipo, origem, oferta_id, _equivalentes(con, tipo, texto, origem, oferta_id) + [chave])
-    grupo = _grupo_legado(con, texto, tipo, origem, oferta_id)
-    if not grupo:
-        return _dono_adotado(adot, ent_h), None
-    novo = _prova_no_diario(chave, ent_h) or next((f"item:{r['id']}" for r in adot if _prova_do_item(r)), None)
-    prova_leg = {r["id"]: _prova_legado(r, ent_h) for r in grupo}
-    distintas = {p for p in (novo, *prova_leg.values()) if p}
-    if len(distintas) > 1:
-        for r in grupo:
-            if prova_leg[r["id"]] and prova_leg[r["id"]] != novo:
-                _bloquear(con, r["id"], _AMBIGUA)
-            else:
-                _descartar_copia(con, r["id"], _COPIA)
+    lev = _levantar(con, chave, texto, tipo, origem, oferta_id)
+    itens, provas = lev["itens"], lev["provas"]
+    if len(provas) > 1:
+        for i in itens:
+            _bloquear(con, i["row"]["id"], _AMBIGUA)
         return None, envio.resultado(envio.INCERTO, _AMBIGUA)
-    if novo and adot:
-        dono_leg = None                   # a prova ja esta com a entrega adotada: os antigos sao copias
-    else:
-        # o antigo com a prova (a mesma da chave, se ela ja tem); sem prova e sem item adotado, o mais antigo representa a entrega
-        dono_leg = next((r for r in grupo if prova_leg[r["id"]] and (not novo or prova_leg[r["id"]] == novo)), None)
-        if dono_leg is None and not adot:
-            dono_leg = grupo[0]
-    if dono_leg is not None:
-        for r in adot:
-            if not _prova_do_item(r):
-                _descartar_copia(con, r["id"], _COPIA)
-    for r in grupo:
-        if dono_leg is None or r["id"] != dono_leg["id"]:
-            _descartar_copia(con, r["id"], _COPIA)
-    if dono_leg is None:
-        return _dono_adotado(adot, ent_h), None
-    con.execute("UPDATE outbox SET entrega=? WHERE id=? AND entrega IS NULL", (chave, dono_leg["id"]))
-    con.commit()
-    if prova_leg[dono_leg["id"]]:
-        _herdar_prova(dono_leg, chave, ent_h, texto)
-    return dono_leg["id"], None
+    prova = next(iter(provas), None)
+    # a prova de uma chave equivalente vale mesmo sem item na fila (queda antes de enfileirar, entrega direta; S02-R5, B2)
+    if prova and not _passar_prova(chave, prova, lev):
+        return None, envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
+    if not itens:
+        return None, None
+    dono = min(itens, key=lambda i: (not _enviado(i["row"]), not (i["prova"] and i["original"]), not i["prova"],
+                                     not i["adotado"], i["row"]["id"]))
+    for i in itens:
+        if i is not dono:
+            _descartar_copia(con, i["row"]["id"], _COPIA)
+    r = dono["row"]
+    if r["entrega"] != chave:
+        con.execute("UPDATE outbox SET entrega=? WHERE id=? AND entrega IS ?", (chave, r["id"], r["entrega"]))
+        con.commit()
+    return int(r["id"]), None
 
 
 def adotar_legado(con: sqlite3.Connection | None, *, texto: str, origem: str, tipo: str, entrega: str, oferta_id: int | None = None) -> tuple[bool, str] | None:
@@ -378,6 +391,8 @@ def adotar_legado(con: sqlite3.Connection | None, *, texto: str, origem: str, ti
         return _organizar(con, entrega, texto, tipo, origem, oferta_id)[1]
     except (sqlite3.Error, envio.DiarioIlegivel):
         return None                       # o canal recusa disparar com o diario ilegivel
+    except OSError:
+        return envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
 
 
 def _resolver_chave(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, tuple[bool, str] | None]:
@@ -390,7 +405,7 @@ def _resolver_chave(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, tup
         destino = next((c for c in chaves if envio.tem_registro(c)), chaves[0] if chaves else f"outbox:{row['id']}")
     try:
         dono, bloqueio = _organizar(con, destino, row["texto"], row["tipo"], row["origem"], row["oferta_id"])
-    except envio.DiarioIlegivel:
+    except (envio.DiarioIlegivel, OSError):
         return destino, envio.resultado(envio.ANTES_ENTER, "diario de envio ilegivel; item conservado na fila, nada enviado")
     if bloqueio:
         return destino, bloqueio
@@ -499,7 +514,8 @@ def drenar(
         try:  # medir nunca derruba a entrega
             from . import latencia
             na_fila = (dt.datetime.now() - dt.datetime.strptime(str(row["criado_em"])[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
-            latencia.registrar("envio_fila", outbox_id=int(row["id"]), tipo=row["tipo"], ok=bool(ok), duracao_s=round(time.perf_counter() - _t, 2),
+            latencia.registrar("envio_fila", outbox_id=int(row["id"]), tipo=row["tipo"], ok=bool(ok),
+                               duplicado=(not ok and envio.codigo(info) == envio.DUPLICADO) or None, duracao_s=round(time.perf_counter() - _t, 2),
                                na_fila_s=round(na_fila, 1) if 0 <= na_fila < 7 * 86400 else None)
         except Exception:  # noqa: BLE001
             pass

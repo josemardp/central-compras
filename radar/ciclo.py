@@ -123,7 +123,8 @@ def executar_ciclo(
     ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, mensagem, entrega)
     try:
         from . import latencia
-        latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duracao_s=round(time.perf_counter() - _t, 2), chars=len(mensagem))
+        latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duplicado=(not ok and envio.codigo(info) == envio.DUPLICADO) or None,
+                           duracao_s=round(time.perf_counter() - _t, 2), chars=len(mensagem))
     except Exception:  # noqa: BLE001 - medir nunca derruba o relatorio
         pass
     print(f"[ZAP] ok={ok} | {info}")
