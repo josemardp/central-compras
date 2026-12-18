@@ -1091,7 +1091,7 @@ def _classe_id(msg_id: Any, alvo: str) -> str:
 
 
 def _avaliar(m: dict, msg_id: str, alvo: str, h: str) -> tuple[str, int | None]:
-    """A mensagem com o id desta tentativa: ('confirmada'|'pendente'|'diferente'|'nada', ack)."""
+    """A mensagem com o id desta tentativa: ('confirmada'|'erro_servico'|'pendente'|'diferente'|'nada', ack)."""
     if not isinstance(m, dict) or m.get("existe") is not True:
         return "nada", None
     if m.get("id") != msg_id or m.get("fromMe") is not True or m.get("remote") != alvo or envio.hash_texto(m.get("body") or "") != h:
@@ -1099,6 +1099,8 @@ def _avaliar(m: dict, msg_id: str, alvo: str, h: str) -> tuple[str, int | None]:
     ack = m.get("ack")
     if isinstance(ack, int) and not isinstance(ack, bool) and ack >= 1:
         return "confirmada", ack
+    if isinstance(ack, int) and not isinstance(ack, bool) and ack < 0:
+        return "erro_servico", ack
     return "pendente", ack
 
 
@@ -1302,6 +1304,7 @@ def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: st
             envio.marcar(chave_envio, "confirmado", ack=ack, **ref)
             return (*envio.resultado(envio.CONFIRMADO, f"mensagem desta tentativa no chat proprio ({ACK_NOME.get(ack, ack)})"), False)
         motivo = {"pendente": f"mensagem registrada no chat, sem aceite do servico ({ACK_NOME.get(ack, ack)})",
+                  "erro_servico": f"mensagem registrada no chat com erro no servico ({ACK_NOME.get(ack, ack)}); conferir antes de reenviar",
                   "diferente": "a mensagem desta tentativa nao confere com o texto, o id ou o destino",
                   "nada": "disparo sem mensagem visivel no chat"}[achado]
         envio.marcar(chave_envio, "incerto", motivo=achado, **ref)

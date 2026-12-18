@@ -60,6 +60,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Callable
@@ -94,6 +95,7 @@ PENDENTE = frozenset({"tentativa", "enter", "incerto"})
 CONFIRMADOS = frozenset({"confirmado", "reconciliado"})
 RESOLVIDO = CONFIRMADOS | {"abortado", CONTESTADO}
 REF_CAMPOS = ("msg", "alvo_h", "hash_texto", "ent_h", "conta_h")
+ORIGEM_CAMPOS = ("herdado_de", "item_fila", "origem_prova")
 FOLGA_MINIMA_S = 5.0   # com menos prazo que isso nada comeca (nada e disparado)
 _MAX_BYTES = 512_000
 _GUARDA_RESOLVIDOS_D = 30
@@ -102,6 +104,100 @@ _RE_COD = re.compile(r"^\[(\w+)\]")
 
 class DiarioIlegivel(Exception):
     """O diario nao pode ser lido com seguranca: nenhum disparo ate conferir."""
+
+
+class EstadoOcupado(OSError):
+    """Outro processo ou thread segura a exclusao do estado de envio alem da espera."""
+
+
+_TRAVAS_IN_PROC_GUARD = threading.Lock()
+_TRAVAS_IN_PROC: dict[str, list[Any]] = {}
+
+
+def _trava_thread(chave_arq: str) -> list[Any]:
+    with _TRAVAS_IN_PROC_GUARD:
+        entrada = _TRAVAS_IN_PROC.get(chave_arq)
+        if entrada is None:
+            entrada = [threading.RLock(), 0]
+            _TRAVAS_IN_PROC[chave_arq] = entrada
+        return entrada
+
+
+def _adquirir_arq_lock(f) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            f.write(b"\0")
+            f.flush()
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _soltar_arq_lock(f) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def exclusao_estado(espera_s: float | None = 15.0):
+    """Exclusao reentrante (thread + processo) sobre o estado local do envio (diario + SQLite outbox).
+    Ordem de travas: trava externa 'whatsapp-envio' -> exclusao_estado -> transacao SQLite. Nunca envolve IO de rede/WPP."""
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
+    arq = d / "estado-envio.lock"
+    chave_arq = str(arq.resolve())
+    entrada = _trava_thread(chave_arq)
+    rlock = entrada[0]
+    prazo = None if espera_s is None else time.monotonic() + max(0.0, float(espera_s))
+    if not rlock.acquire(timeout=-1 if espera_s is None else max(0.0, float(espera_s))):
+        raise EstadoOcupado("estado de envio ocupado por outra thread")
+    entrada[1] += 1
+    fh = None
+    locked = False
+    try:
+        if entrada[1] == 1:
+            fh = open(str(arq), "a+b")
+            while not _adquirir_arq_lock(fh):
+                if prazo is not None and time.monotonic() >= prazo:
+                    raise EstadoOcupado("estado de envio ocupado por outro processo")
+                time.sleep(0.02)
+            locked = True
+        yield
+    finally:
+        try:
+            if fh is not None:
+                if locked:
+                    try:
+                        _soltar_arq_lock(fh)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        finally:
+            entrada[1] -= 1
+            rlock.release()
 
 
 def resultado(codigo: str, motivo: str) -> tuple[bool, str]:
@@ -388,45 +484,74 @@ def _compactar() -> None:
         pass
 
 
+def _origem_anterior(chave_envio: str, pend_ant: dict[str, Any], ent_h: str | None) -> dict[str, Any]:
+    """Recupera campos de origem (`herdado_de`, `item_fila`, `origem_prova`) da tentativa atual, inclusive se nao estavam
+    em `envios-pendentes.json` (compatibilidade com registros anteriores a S02-R7)."""
+    out: dict[str, Any] = {}
+    if pend_ant and (not ent_h or not pend_ant.get("ent_h") or pend_ant.get("ent_h") == ent_h):
+        for k in ORIGEM_CAMPOS:
+            if pend_ant.get(k) is not None:
+                out[k] = pend_ant[k]
+    if out:
+        return out
+    try:
+        regs = _todos_registros(chave_envio)
+    except DiarioIlegivel:
+        return out
+    for r in reversed(regs):
+        if ent_h and r.get("ent_h") and r.get("ent_h") != ent_h:
+            break
+        for k in ORIGEM_CAMPOS:
+            if r.get(k) is not None and k not in out:
+                out[k] = r[k]
+        if out or r.get("estado") == "tentativa":
+            break
+    return out
+
+
 def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
     """Anexa um registro com fsync (diario e testemunha SQLite) e atualiza a lista de pendencias. LEVANTA em falha: quem vai
-    disparar precisa saber que nao registrou. Registros pendentes herdam a referencia (mensagem, destino, texto) do anterior."""
-    d = _dir()
-    d.mkdir(parents=True, exist_ok=True)
-    arq = _arq()
-    if arq.exists() and arq.stat().st_size > _MAX_BYTES:
-        _compactar()
-    _reparar_cauda(arq)
-    try:
-        pend = _ler_pendentes()
-    except DiarioIlegivel:
-        pend = None
-    anterior = (pend or {}).get(chave_envio) or {}
-    ref = {k: anterior[k] for k in REF_CAMPOS if anterior.get(k) is not None} if estado != "tentativa" else {}
-    ref.update({k: v for k, v in campos.items() if v is not None})
-    reg = {"ts": marca_tempo(), "chave": chave_envio, "estado": estado, **ref}
-    if _CHAMADA.get():
-        reg["chamada"] = _CHAMADA.get()
-    with arq.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(reg, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        _sombra_gravar(reg)
-    except sqlite3.Error as exc:
+    disparar precisa saber que nao registrou. Registros pendentes herdam referencia e origem da entrega atual."""
+    with exclusao_estado():
+        d = _dir()
+        d.mkdir(parents=True, exist_ok=True)
+        arq = _arq()
+        if arq.exists() and arq.stat().st_size > _MAX_BYTES:
+            _compactar()
+        _reparar_cauda(arq)
+        try:
+            pend = _ler_pendentes()
+        except DiarioIlegivel:
+            pend = None
+        anterior = (pend or {}).get(chave_envio) or {}
+        ref = {k: anterior[k] for k in REF_CAMPOS if anterior.get(k) is not None} if estado != "tentativa" else {}
+        if estado != "tentativa":
+            ent_h_ref = campos.get("ent_h") or ref.get("ent_h")
+            ref.update(_origem_anterior(chave_envio, anterior, ent_h_ref))
+        ref.update({k: v for k, v in campos.items() if v is not None})
+        reg = {"ts": marca_tempo(), "chave": chave_envio, "estado": estado, **ref}
+        if _CHAMADA.get():
+            reg["chamada"] = _CHAMADA.get()
+        with arq.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(reg, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            _sombra_gravar(reg)
+        except sqlite3.Error as exc:
+            if estado in PENDENTE:
+                raise OSError("testemunha SQLite do diario indisponivel") from exc   # registrado no diario; o disparo nao segue
+        if pend is None:
+            if estado in PENDENTE:
+                raise OSError("lista de pendencias ilegivel")  # registrado no diario; o disparo nao segue
+            return
         if estado in PENDENTE:
-            raise OSError("testemunha SQLite do diario indisponivel") from exc   # registrado no diario; o disparo nao segue
-    if pend is None:
-        if estado in PENDENTE:
-            raise OSError("lista de pendencias ilegivel")  # registrado no diario; o disparo nao segue
-        return
-    if estado in PENDENTE:
-        pend[chave_envio] = {k: reg[k] for k in ("ts", "estado", "conflito", *REF_CAMPOS) if k in reg}
-    elif estado in RESOLVIDO:
-        pend.pop(chave_envio, None)
-    else:
-        return
-    _gravar_atomico(_arq_pendentes(), json.dumps(pend, ensure_ascii=False, sort_keys=True))
+            pend[chave_envio] = {k: reg[k] for k in ("ts", "estado", "conflito", *REF_CAMPOS, *ORIGEM_CAMPOS) if k in reg}
+        elif estado in RESOLVIDO:
+            pend.pop(chave_envio, None)
+        else:
+            return
+        _gravar_atomico(_arq_pendentes(), json.dumps(pend, ensure_ascii=False, sort_keys=True))
 
 
 def _desde_desfecho(regs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -454,7 +579,7 @@ def situacao(chave_envio: str) -> dict[str, Any] | None:
     if base.get("estado") not in PENDENTE:
         base["estado"] = "incerto"
     fontes = [pend or {}, *reversed(_desde_desfecho(regs_a)), *reversed(_desde_desfecho(regs_b))]
-    for k in REF_CAMPOS:
+    for k in (*REF_CAMPOS, *ORIGEM_CAMPOS):
         if base.get(k) is None:
             for f in fontes:
                 if f.get(k) is not None:
@@ -493,14 +618,25 @@ def contestados() -> list[dict[str, Any]]:
 def marcar_se_pendente(chave_envio: str, lida: dict[str, Any] | None, estado: str, /, **campos: Any) -> bool:
     """Grava so se a tentativa pendente ainda e EXATAMENTE a que foi lida: a referencia completa (mensagem, destino, texto,
     entrega e conta) tem de coincidir, e as testemunhas nao podem divergir entre si. Leitura antiga nunca resolve tentativa
-    nova nem apaga pendencia diferente. Quem chama segura a trava de envio."""
-    atual = situacao(chave_envio)
-    if not atual or atual.get("estado") not in PENDENTE or atual.get("conflito") or not isinstance(lida, dict):
-        return False
-    if any(lida.get(k) != atual.get(k) for k in REF_CAMPOS):
-        return False
-    marcar(chave_envio, estado, **campos)
-    return True
+    nova nem apaga pendencia diferente. Serializada sob `exclusao_estado`."""
+    with exclusao_estado():
+        atual = situacao(chave_envio)
+        if not atual or atual.get("estado") not in PENDENTE or atual.get("conflito") or not isinstance(lida, dict):
+            return False
+        if any(lida.get(k) != atual.get(k) for k in REF_CAMPOS):
+            return False
+        marcar(chave_envio, estado, **campos)
+        return True
+
+
+def marcar_se_sem_disparo(chave_envio: str, estado: str, /, **campos: Any) -> bool:
+    """Grava sob `exclusao_estado` apenas se `chave_envio` ainda nao tem disparo registrado (pendente, confirmado ou contestado)."""
+    with exclusao_estado():
+        n = situacao(chave_envio)
+        if n and n.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
+            return False
+        marcar(chave_envio, estado, **campos)
+        return True
 
 
 def mesma_entrega(reg: dict[str, Any], chave_envio: str, ent_h: str, h_texto: str | None = None) -> bool:
@@ -611,28 +747,32 @@ def prova_compativel(reg: dict[str, Any] | None, conta_h: str | None, alvos_h: s
 
 def herdar(nova: str, antiga: str, ent_h: str) -> bool:
     """Copia para a chave `nova` a prova (pendente ou confirmada) da chave `antiga`, sem apagar a original. Nunca toca o que
-    `nova` ja tem de disparo. Usada na adocao de itens da fila antigos pela identidade da origem."""
-    try:
-        a, n = situacao(antiga), situacao(nova)
-    except DiarioIlegivel:
-        return False
-    if not a or a.get("estado") not in PENDENTE | CONFIRMADOS | {CONTESTADO}:
-        return False
-    a_pend = a["estado"] in PENDENTE
-    # S02-R6 (C2): a chave nova que ja tem disparo registrado (pendente, confirmado ou contestado) nunca e sobrescrita; antes
-    # uma prova pendente de outra chave substituia uma confirmacao
-    if n and n.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
-        return False
-    ref = {k: a[k] for k in REF_CAMPOS if a.get(k) is not None}
-    ref["ent_h"] = ent_h
-    extra: dict[str, Any] = {}
-    if a.get("conflito"):
-        extra["conflito"] = True          # a divergencia da chave antiga continua bloqueando a nova (S02-R4, A5)
-    if a["estado"] == CONTESTADO and a.get("visto_conta_h"):
-        extra["visto_conta_h"] = a["visto_conta_h"]
-    estado = "incerto" if a_pend else (CONTESTADO if a["estado"] == CONTESTADO else "confirmado")
-    marcar(nova, estado, via="herdado", herdado_de=antiga, **extra, **ref)
-    return True
+    `nova` ja tem de disparo. Serializada sob `exclusao_estado` para evitar corrida entre leitura e gravacao."""
+    with exclusao_estado():
+        try:
+            a, n = situacao(antiga), situacao(nova)
+        except DiarioIlegivel:
+            return False
+        if not a or a.get("estado") not in PENDENTE | CONFIRMADOS | {CONTESTADO}:
+            return False
+        a_pend = a["estado"] in PENDENTE
+        # S02-R6 (C2): a chave nova que ja tem disparo registrado (pendente, confirmado ou contestado) nunca e sobrescrita
+        if n and n.get("estado") in PENDENTE | CONFIRMADOS | {CONTESTADO}:
+            return False
+        ref = {k: a[k] for k in REF_CAMPOS if a.get(k) is not None}
+        ref["ent_h"] = ent_h
+        extra: dict[str, Any] = {}
+        if a.get("item_fila") is not None:
+            extra["item_fila"] = a["item_fila"]
+        if a.get("origem_prova") is not None:
+            extra["origem_prova"] = a["origem_prova"]
+        if a.get("conflito"):
+            extra["conflito"] = True          # a divergencia da chave antiga continua bloqueando a nova (S02-R4, A5)
+        if a["estado"] == CONTESTADO and a.get("visto_conta_h"):
+            extra["visto_conta_h"] = a["visto_conta_h"]
+        estado = "incerto" if a_pend else (CONTESTADO if a["estado"] == CONTESTADO else "confirmado")
+        marcar(nova, estado, via="herdado", herdado_de=antiga, **extra, **ref)
+        return True
 
 
 def msg_reivindicada(chave_envio: str, msg: str | None, alvo_h: str | None) -> str | None:

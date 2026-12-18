@@ -134,11 +134,14 @@ def executar_ciclo(
     if duplicado:
         _aviso(f"{rotulo}: conteudo ja estava no chat proprio; nada reenviado ({info})")
     elif not ok and con is not None:
-        outbox.enfileirar(con, mensagem, origem, info, entrega=entrega)
-        if envio.e_incerto(info):
-            _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
-        else:
-            _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
+        try:
+            outbox.enfileirar(con, mensagem, origem, info, entrega=entrega)
+            if envio.e_incerto(info):
+                _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
+            else:
+                _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
+        except (sqlite3.Error, envio.EstadoOcupado) as exc:
+            _aviso(f"{rotulo}: falha ao gravar fila ({type(exc).__name__}); envio encerrado ({info})")
     if (ok or duplicado) and con is not None:
         try:
             outbox.aplicar_reconciliacao(con)       # item da fila que esta mesma entrega confirmou deixa de ficar incerto

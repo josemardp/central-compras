@@ -58,6 +58,15 @@ def _fmt(d: dt.datetime) -> str:
     return d.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _desfazer(con: sqlite3.Connection) -> None:
+    rb = getattr(con, "rollback", None)
+    if callable(rb):
+        try:
+            rb()
+        except sqlite3.Error:
+            pass
+
+
 def enfileirar(
     con: sqlite3.Connection, texto: str, origem: str, erro: str, *, tipo: str = "relatorio",
     ttl_min: float | None = None, oferta_id: int | None = None, agora_dt: dt.datetime | None = None, entrega: str | None = None,
@@ -66,58 +75,76 @@ def enfileirar(
     if ttl_min is None:
         ttl_min = TTL_ALERTA_MIN if tipo == "alerta" else TTL_RELATORIO_H * 60
     desfecho = envio.desfecho_na_fila(erro)
-    if entrega:   # a mesma entrega nao vira um segundo item (o relatorio repetido nao duplica a fila)
-        # S02-R5 (B6): a copia ja descartada tambem conta, mas so para um novo `[duplicado]` (S02-R6, C3): falha comum ou
-        # `[incerto]` da mesma entrega nunca e engolida pela linha descartada
-        absorve = envio.DESFECHO_DUPLICATA if desfecho == envio.DESFECHO_DUPLICATA else envio.DESFECHO_INCERTO
-        ant = con.execute("SELECT id, desfecho FROM outbox WHERE entrega = ? AND texto = ? AND (desfecho IS NULL OR desfecho IN (?, ?, 'enviado')) "
-                          "ORDER BY id LIMIT 1", (entrega, texto, envio.DESFECHO_INCERTO, absorve)).fetchone()
-        if ant:
-            if desfecho and ant["desfecho"] is None:
-                # S02-R4 (A7): so grava se o item continua como foi lido; outra execucao pode ter confirmado no meio
-                con.execute("UPDATE outbox SET desfecho = ?, ultimo_erro = ? WHERE id = ? AND enviado_em IS NULL AND desfecho IS NULL",
-                            (desfecho, erro[:300], ant["id"]))
-                con.commit()
-            return int(ant["id"])
-    cur = con.execute(
-        "INSERT INTO outbox (criado_em, origem, texto, tentativas, ultimo_erro, tipo, expira_em, oferta_id, desfecho, entrega) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (_fmt(agora_dt), origem, texto, 0 if envio.sem_saldo(erro) else 1, erro[:300], tipo, _fmt(agora_dt + dt.timedelta(minutes=ttl_min)), oferta_id,
-         desfecho, entrega),
-    )
-    con.commit()
-    return int(cur.lastrowid)
+    with envio.exclusao_estado():
+        if entrega:   # a mesma entrega nao vira um segundo item (o relatorio repetido nao duplica a fila)
+            # S02-R5 (B6): a copia ja descartada tambem conta, mas so para um novo `[duplicado]` (S02-R6, C3): falha comum ou
+            # `[incerto]` da mesma entrega nunca e engolida pela linha descartada
+            absorve = envio.DESFECHO_DUPLICATA if desfecho == envio.DESFECHO_DUPLICATA else envio.DESFECHO_INCERTO
+            ant = con.execute("SELECT id, desfecho FROM outbox WHERE entrega = ? AND texto = ? AND (desfecho IS NULL OR desfecho IN (?, ?, 'enviado')) "
+                              "ORDER BY id LIMIT 1", (entrega, texto, envio.DESFECHO_INCERTO, absorve)).fetchone()
+            if ant:
+                if desfecho and ant["desfecho"] is None:
+                    # S02-R4 (A7): so grava se o item continua como foi lido; outra execucao pode ter confirmado no meio
+                    con.execute("UPDATE outbox SET desfecho = ?, ultimo_erro = ? WHERE id = ? AND enviado_em IS NULL AND desfecho IS NULL",
+                                (desfecho, erro[:300], ant["id"]))
+                    con.commit()
+                return int(ant["id"])
+        cur = con.execute(
+            "INSERT INTO outbox (criado_em, origem, texto, tentativas, ultimo_erro, tipo, expira_em, oferta_id, desfecho, entrega) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (_fmt(agora_dt), origem, texto, 0 if envio.sem_saldo(erro) else 1, erro[:300], tipo, _fmt(agora_dt + dt.timedelta(minutes=ttl_min)), oferta_id,
+             desfecho, entrega),
+        )
+        con.commit()
+        return int(cur.lastrowid)
 
 
 def _fechar_com_diario(con: sqlite3.Connection, rows: list[sqlite3.Row], desfecho_final: str, motivo: str | None = None) -> int:
-    """Antes de dar um item como vencido, esgotado ou descartado, consulta o diario: confirmacao compativel vira 'enviado'
-    (nunca autoriza nova entrega), disparo sem desfecho (ou confirmacao sem prova compativel, ou contestada) vira
-    'incerto_aguarda_reconciliacao'; so o que nao tem nenhum disparo registrado recebe o desfecho final. Cada gravacao e
-    condicionada ao estado lido."""
+    """Antes de dar um item como vencido, esgotado ou descartado, organiza duplicidades/ambiguidades e consulta o diario:
+    confirmacao compativel vira 'enviado' (nunca em mais de um item por prova), disparo sem desfecho (ou confirmacao sem
+    prova compativel, ou contestada) vira 'incerto_aguarda_reconciliacao'; so o que nao tem nenhum disparo registrado recebe
+    o desfecho final. Cada gravacao e condicionada ao estado lido sob `exclusao_estado`."""
     n = 0
     conta_h = envio.conta_esperada_h()
-    for row in rows:
-        chave = _chave_do_item(con, row)
-        ent_h = envio.hash_texto(row["texto"])
-        try:
-            reg = envio.situacao(chave)
-        except envio.DiarioIlegivel:
-            reg = {"estado": "incerto"}      # ilegivel: na duvida nao encerra como se nada tivesse saido
-        if envio.confirmada_offline(reg, chave, ent_h, conta_h):
-            if _promover(con, row["id"], None):
-                con.execute("UPDATE outbox SET ultimo_erro=? WHERE id=?", ("[confirmado] recuperado do diario antes de encerrar", row["id"]))
+    with envio.exclusao_estado():
+        for row in rows:
+            atual = con.execute("SELECT * FROM outbox WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (row["id"],)).fetchone()
+            if atual is None:
+                continue
+            chave_org = atual["entrega"] or _destino_do_item(con, atual)
+            try:
+                lev = _levantar(con, chave_org, atual["texto"], atual["tipo"], atual["origem"], atual["oferta_id"])
+            except (envio.DiarioIlegivel, OSError):
+                lev = None
+            if lev is not None and (len(lev["itens"]) > 1 or len(lev["provas"]) > 1):
+                try:
+                    _organizar(con, chave_org, atual["texto"], atual["tipo"], atual["origem"], atual["oferta_id"])
+                except (envio.DiarioIlegivel, OSError):
+                    pass
+                atual = con.execute("SELECT * FROM outbox WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (row["id"],)).fetchone()
+                if atual is None:
+                    continue
+            chave = _chave_do_item(con, atual)
+            ent_h = envio.hash_texto(atual["texto"])
+            try:
+                reg = envio.situacao(chave)
+            except envio.DiarioIlegivel:
+                reg = {"estado": "incerto"}      # ilegivel: na duvida nao encerra como se nada tivesse saido
+            if envio.confirmada_offline(reg, chave, ent_h, conta_h):
+                if _promover(con, atual["id"], None):
+                    con.execute("UPDATE outbox SET ultimo_erro=? WHERE id=?", ("[confirmado] recuperado do diario antes de encerrar", atual["id"]))
+                    con.commit()
+                    n += 1
+            elif reg and reg.get("estado") in _TEM_DISPARO:
+                cur = con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
+                                  (envio.DESFECHO_INCERTO, "[incerto] ha disparo no diario sem prova compativel; nada reenviado", atual["id"]))
                 con.commit()
-                n += 1
-        elif reg and reg.get("estado") in _TEM_DISPARO:
-            cur = con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
-                              (envio.DESFECHO_INCERTO, "[incerto] ha disparo no diario sem prova compativel; nada reenviado", row["id"]))
-            con.commit()
-            n += cur.rowcount
-        else:
-            cur = con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=COALESCE(?, ultimo_erro) WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
-                              (desfecho_final, motivo and motivo[:300], row["id"]))
-            con.commit()
-            n += cur.rowcount
+                n += cur.rowcount
+            else:
+                cur = con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=COALESCE(?, ultimo_erro) WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
+                                  (desfecho_final, motivo and motivo[:300], atual["id"]))
+                con.commit()
+                n += cur.rowcount
     return n
 
 
@@ -171,8 +198,9 @@ def _equivalentes(con: sqlite3.Connection, tipo: str, texto: str, origem: str | 
         try:
             chaves += [f"candidato:{r[0]}" for r in con.execute(
                 "SELECT id FROM candidatos_alerta WHERE oferta_id = ? AND mensagem = ? ORDER BY id", (oferta_id, texto))]
-        except sqlite3.Error:
-            pass
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
         return chaves + [f"alerta:{oferta_id}:{h}"]
     return [f"relatorio:{origem}:{h}"]
 
@@ -216,21 +244,26 @@ _VIGENTE = "(desfecho IS NULL OR desfecho IN (?, 'enviado') OR enviado_em IS NOT
 
 
 def _identidade(chave: str, reg: dict[str, Any]) -> str:
-    """Identidade da prova de um registro com disparo: a mensagem, quando registrada; sem ela, a origem da cadeia de heranca
-    (S02-R6, C2): a mesma prova copiada para varias chaves continua sendo UMA prova. Registro escrito a partir de um item
-    antigo da fila (`item_fila`) e a prova desse item."""
+    """Identidade da prova de um registro com disparo: a mensagem, quando registrada; sem ela, a origem persistida
+    (`origem_prova` / `item_fila`) ou a origem da cadeia `herdado_de` (com deteccao de ciclo, sem teto arbitrario)."""
     if reg.get("msg"):
         return f"msg:{reg['msg']}"
+    if reg.get("origem_prova"):
+        return str(reg["origem_prova"])
     vistos = {chave}
     while True:
         if reg.get("item_fila") is not None:
             return f"item:{reg['item_fila']}"
         ant = reg.get("herdado_de")
-        if not ant or ant in vistos or len(vistos) > 20:
+        if not ant or ant in vistos:
             return f"chave:{chave}"
         anterior = envio.situacao(ant)
         if not anterior:
             return f"chave:{ant}"
+        if anterior.get("msg"):
+            return f"msg:{anterior['msg']}"
+        if anterior.get("origem_prova"):
+            return str(anterior["origem_prova"])
         vistos.add(ant)
         chave, reg = ant, anterior
 
@@ -250,21 +283,21 @@ def _original(chave: str) -> bool:
     return not reg.get("herdado_de")
 
 
-def _grupo_legado(con: sqlite3.Connection, texto: str, tipo: str, origem: str, oferta_id: int | None) -> list[sqlite3.Row]:
-    """Itens antigos (sem identidade) com este conteudo que ainda contam: pendentes, incertos ou enviados. Item ja encerrado
-    (vencido, esgotado, descartado) nao disputa a entrega (S02-R5, B1)."""
-    return con.execute(f"SELECT * FROM outbox WHERE entrega IS NULL AND {_mesmo_conteudo(tipo)} AND {_VIGENTE} ORDER BY id",
-                       (*_params(tipo, texto, origem, oferta_id), envio.DESFECHO_INCERTO)).fetchall()
-
-
-def _adotados(con: sqlite3.Connection, texto: str, tipo: str, origem: str | None, oferta_id: int | None, chaves) -> list[sqlite3.Row]:
-    """Itens do mesmo conteudo que ja tem identidade equivalente e ainda contam (pendente, incerto ou enviado)."""
-    chaves = sorted(set(chaves))
-    if not chaves:
-        return []
-    marcas = ",".join("?" * len(chaves))
-    return con.execute(f"SELECT * FROM outbox WHERE entrega IN ({marcas}) AND {_mesmo_conteudo(tipo)} AND {_VIGENTE} ORDER BY id",
-                       (*chaves, *_params(tipo, texto, origem, oferta_id), envio.DESFECHO_INCERTO)).fetchall()
+def _itens_da_entrega(con: sqlite3.Connection, texto: str, tipo: str, origem: str | None,
+                      oferta_id: int | None, chaves) -> list[sqlite3.Row]:
+    """Consulta unica de itens vigentes da entrega (adotados e antigos sem identidade), evitando split-read entre tabelas."""
+    chaves_u = sorted(set(chaves))
+    if chaves_u:
+        marcas = ",".join("?" * len(chaves_u))
+        where_entrega = f"(entrega IS NULL OR entrega IN ({marcas}))"
+        params_entrega: tuple = tuple(chaves_u)
+    else:
+        where_entrega = "entrega IS NULL"
+        params_entrega = ()
+    return con.execute(
+        f"SELECT * FROM outbox WHERE {where_entrega} AND {_mesmo_conteudo(tipo)} AND {_VIGENTE} ORDER BY id",
+        (*params_entrega, *_params(tipo, texto, origem, oferta_id), envio.DESFECHO_INCERTO),
+    ).fetchall()
 
 
 def _prova_do_item(row: sqlite3.Row) -> str | None:
@@ -280,141 +313,163 @@ def _enviado(row: sqlite3.Row) -> bool:
     return row["enviado_em"] is not None or row["desfecho"] == "enviado"
 
 
-def _descartar_copia(con: sqlite3.Connection, oid: int, motivo: str) -> None:
+def _descartar_copia(con: sqlite3.Connection, oid: int, motivo: str, *, commitar: bool = True) -> None:
     con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND (desfecho IS NULL OR desfecho = ?)",
                 (envio.DESFECHO_DUPLICATA, f"[{envio.DUPLICADO}] {motivo}"[:300], oid, envio.DESFECHO_INCERTO))
-    con.commit()
+    if commitar:
+        con.commit()
 
 
-def _bloquear(con: sqlite3.Connection, oid: int, motivo: str) -> None:
+def _bloquear(con: sqlite3.Connection, oid: int, motivo: str, *, commitar: bool = True) -> None:
     con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
                 (envio.DESFECHO_INCERTO, f"[{envio.INCERTO}] {motivo}"[:300], oid))
-    con.commit()
+    if commitar:
+        con.commit()
 
 
 _COPIA = "copia de item repetido; a entrega pertence ao item com a prova (ou ao mais antigo), nada enviado"
 _AMBIGUA = "itens repetidos com mais de uma prova; identidade ambigua, nada reenviado"
 _SEM_DIARIO = "diario de envio indisponivel ao passar a prova para a entrega; nada gravado, nada enviado"
+_BANCO_INDISPONIVEL = "banco de dados indisponivel ao organizar a entrega; nada enviado"
 
 
 def _levantar(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
               oferta_id: int | None) -> dict[str, Any]:
-    """Fase de LEITURA de `_organizar` (nada e gravado): itens e provas da entrega. LEVANTA DiarioIlegivel."""
+    """Fase de LEITURA de `_organizar` (nada e gravado): consulta unica no SQLite seguida de leitura fresca do diario.
+    LEVANTA DiarioIlegivel ou sqlite3.Error."""
     ent_h = envio.hash_texto(texto)
     chaves = list(dict.fromkeys([chave, *_equivalentes(con, tipo, texto, origem, oferta_id)]))
+    rows = _itens_da_entrega(con, texto, tipo, origem, oferta_id, chaves)
     no_diario = {k: _prova_no_diario(k, ent_h) for k in chaves}
     itens: list[dict[str, Any]] = []
-    for r in _adotados(con, texto, tipo, origem, oferta_id, chaves):
-        p = no_diario.get(r["entrega"]) if r["entrega"] in no_diario else _prova_no_diario(r["entrega"], ent_h)
-        fonte = ("chave", r["entrega"]) if p else None
-        original = bool(p) and _original(r["entrega"])
+    for r in rows:
+        adotado = r["entrega"] is not None
+        chave_item = r["entrega"] if adotado else f"outbox:{r['id']}"
+        p = no_diario[chave_item] if adotado and chave_item in no_diario else _prova_no_diario(chave_item, ent_h)
+        fonte = ("chave", chave_item) if p else None
+        original = (bool(p) and _original(chave_item)) if adotado else bool(p)
         if not p and _prova_do_item(r):
             p, fonte, original = f"item:{r['id']}", ("item", r), True
-        itens.append({"row": r, "adotado": True, "prova": p, "fonte": fonte, "original": original})
-    for r in _grupo_legado(con, texto, tipo, origem, oferta_id):
-        propria = f"outbox:{r['id']}"
-        p = _prova_no_diario(propria, ent_h)
-        fonte = ("chave", propria) if p else None
-        if not p and _prova_do_item(r):
-            p, fonte = f"item:{r['id']}", ("item", r)
-        itens.append({"row": r, "adotado": False, "prova": p, "fonte": fonte, "original": bool(p)})
+        itens.append({"row": r, "adotado": adotado, "prova": p, "fonte": fonte, "original": original})
     provas = {p for p in no_diario.values() if p} | {i["prova"] for i in itens if i["prova"]}
     return {"ent_h": ent_h, "chaves": chaves, "no_diario": no_diario, "itens": itens, "provas": provas}
 
 
 def _passar_prova(chave: str, prova: str, lev: dict[str, Any]) -> bool:
-    """Garante que `chave` guarda `prova` no diario, copiando-a de onde ela esta. So devolve True se, RELIDA, a chave mostra
-    exatamente essa prova (S02-R6, C1: queda ou erro no meio nunca deixa a entrega sem a prova)."""
+    """Garante que `chave` guarda `prova` no diario sob `exclusao_estado`, copiando-a de onde ela esta.
+    So devolve True se, RELIDA, a chave mostra exatamente essa prova."""
     ent_h = lev["ent_h"]
-    try:
-        if _prova_no_diario(chave, ent_h) == prova:
-            return True
-        fonte = next((("chave", k) for k, p in lev["no_diario"].items() if p == prova and k != chave), None) \
-            or next((i["fonte"] for i in lev["itens"] if i["prova"] == prova and i["fonte"]), None)
-        if fonte is None:
+    with envio.exclusao_estado():
+        try:
+            if _prova_no_diario(chave, ent_h) == prova:
+                return True
+            fonte = next((("chave", k) for k, p in lev["no_diario"].items() if p == prova and k != chave), None) \
+                or next((i["fonte"] for i in lev["itens"] if i["prova"] == prova and i["fonte"]), None)
+            if fonte is None:
+                return False
+            if fonte[0] == "chave":
+                envio.herdar(chave, fonte[1], ent_h)
+            else:
+                r = fonte[1]
+                estado = "confirmado" if _prova_do_item(r) == "confirmado" else "incerto"
+                envio.marcar_se_sem_disparo(
+                    chave, estado, via="fila_antiga", item_fila=int(r["id"]), origem_prova=f"item:{int(r['id'])}",
+                    ent_h=ent_h, hash_texto=ent_h,
+                    motivo=None if estado == "confirmado" else "item antigo da fila sem referencia da mensagem",
+                )
+            return _prova_no_diario(chave, ent_h) == prova
+        except (envio.DiarioIlegivel, OSError):
             return False
-        if fonte[0] == "chave":
-            envio.herdar(chave, fonte[1], ent_h)
-        else:
-            r = fonte[1]
-            estado = "confirmado" if _prova_do_item(r) == "confirmado" else "incerto"
-            envio.marcar(chave, estado, via="fila_antiga", item_fila=int(r["id"]), ent_h=ent_h, hash_texto=ent_h,
-                         motivo=None if estado == "confirmado" else "item antigo da fila sem referencia da mensagem")
-        return _prova_no_diario(chave, ent_h) == prova
-    except (envio.DiarioIlegivel, OSError):
-        return False
 
 
 def _organizar(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
                oferta_id: int | None) -> tuple[int | None, tuple[bool, str] | None]:
-    """Uma entrega, um dono (decisao do Josemar, S02-R4; regras da S02-R5 e da S02-R6). Primeiro LE tudo, sem gravar nada:
-    os itens ja adotados por chaves equivalentes, os itens antigos sem identidade e o diario de todas essas chaves, e conta
-    as provas DISTINTAS (a mesma mensagem, ou a mesma prova copiada de chave em chave, conta uma vez):
-    - duas ou mais: identidade ambigua; nada e herdado, nenhum item muda de identidade nem e descartado, os pendentes ficam
-      incertos (conferencia manual);
-    - uma ou nenhuma: o dono e, nesta ordem, o item ja enviado, o que detinha a prova antes de qualquer copia, o que a tem por
-      copia, o ja adotado e o mais antigo. A prova passa para `chave` ANTES de qualquer outra gravacao e e relida (erro no
-      diario: bloqueia sem gravar nada); depois as copias saem como `descartado_duplicata` e, por ultimo, o dono passa a
-      usar `chave`.
-    Devolve (id do dono ou None, bloqueio)."""
-    lev = _levantar(con, chave, texto, tipo, origem, oferta_id)
-    itens, provas = lev["itens"], lev["provas"]
-    if len(provas) > 1:
-        for i in itens:
-            _bloquear(con, i["row"]["id"], _AMBIGUA)
-        return None, envio.resultado(envio.INCERTO, _AMBIGUA)
-    prova = next(iter(provas), None)
-    # a prova de uma chave equivalente vale mesmo sem item na fila (queda antes de enfileirar, entrega direta; S02-R5, B2)
-    if prova and not _passar_prova(chave, prova, lev):
-        return None, envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
-    if not itens:
-        return None, None
-    dono = min(itens, key=lambda i: (not _enviado(i["row"]), not (i["prova"] and i["original"]), not i["prova"],
-                                     not i["adotado"], i["row"]["id"]))
-    for i in itens:
-        if i is not dono:
-            _descartar_copia(con, i["row"]["id"], _COPIA)
-    r = dono["row"]
-    if r["entrega"] != chave:
-        con.execute("UPDATE outbox SET entrega=? WHERE id=? AND entrega IS ?", (chave, r["id"], r["entrega"]))
-        con.commit()
-    return int(r["id"]), None
+    """Uma entrega, um dono (decisao do Josemar, S02-R4; S02-R5..R7). Serializada por `exclusao_estado` com consulta unica e
+    transacao SQLite atomica (commit unico + rollback em falha)."""
+    with envio.exclusao_estado():
+        lev = _levantar(con, chave, texto, tipo, origem, oferta_id)
+        itens, provas = lev["itens"], lev["provas"]
+        if len(provas) > 1:
+            try:
+                for i in itens:
+                    _bloquear(con, i["row"]["id"], _AMBIGUA, commitar=False)
+                if itens:
+                    con.commit()
+            except sqlite3.Error:
+                _desfazer(con)
+                raise
+            return None, envio.resultado(envio.INCERTO, _AMBIGUA)
+        prova = next(iter(provas), None)
+        if prova and not _passar_prova(chave, prova, lev):
+            return None, envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
+        if not itens:
+            return None, None
+        dono = min(itens, key=lambda i: (not _enviado(i["row"]), not (i["prova"] and i["original"]), not i["prova"],
+                                         not i["adotado"], i["row"]["id"]))
+        r = dono["row"]
+        alterou = len(itens) > 1 or r["entrega"] != chave
+        try:
+            for i in itens:
+                if i is not dono:
+                    _descartar_copia(con, i["row"]["id"], _COPIA, commitar=False)
+            if r["entrega"] != chave:
+                cur = con.execute("UPDATE outbox SET entrega=? WHERE id=? AND entrega IS ?", (chave, r["id"], r["entrega"]))
+                if cur.rowcount != 1:
+                    _desfazer(con)
+                    return None, envio.resultado(envio.ANTES_ENTER, "item da fila mudou durante a organizacao; nada enviado")
+            if alterou:
+                con.commit()
+        except sqlite3.Error:
+            _desfazer(con)
+            raise
+        return int(r["id"]), None
 
 
 def adotar_legado(con: sqlite3.Connection | None, *, texto: str, origem: str, tipo: str, entrega: str, oferta_id: int | None = None) -> tuple[bool, str] | None:
-    """A origem vai entregar `entrega`. Antes de qualquer disparo, organiza a entrega (ver `_organizar`): a prova de chaves
-    equivalentes e de itens antigos passa para `entrega` e as copias saem. Devolve None se a origem pode seguir (o diario
-    decide) ou (False, [incerto]) quando a identidade e ambigua."""
+    """A origem vai entregar `entrega`. Antes de qualquer disparo, organiza a entrega (ver `_organizar`). Fail-closed: erro de
+    estado ocupado, banco ou diario bloqueia o disparo com motivo recuperavel, nunca devolvendo None em erro."""
     if con is None:
         return None
     try:
         return _organizar(con, entrega, texto, tipo, origem, oferta_id)[1]
-    except (sqlite3.Error, envio.DiarioIlegivel):
-        return None                       # o canal recusa disparar com o diario ilegivel
-    except OSError:
+    except envio.EstadoOcupado:
+        return envio.resultado(envio.POSSE, "estado de envio ocupado por outro processo; nada enviado")
+    except sqlite3.Error as exc:
+        _desfazer(con)
+        return envio.resultado(envio.ANTES_ENTER, f"{_BANCO_INDISPONIVEL} ({type(exc).__name__})")
+    except (envio.DiarioIlegivel, OSError):
         return envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
 
 
-def _resolver_chave(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, tuple[bool, str] | None]:
-    """Chave da entrega do item para a drenagem e a reconciliacao, ja organizada (ver `_organizar`). Item antigo adota a
-    identidade da origem (a que ja tem registro, ou a primeira). Item que nao e o dono da entrega sai sem disparo."""
+def _destino_do_item(con: sqlite3.Connection, row: sqlite3.Row) -> str:
     if row["entrega"]:
-        destino = row["entrega"]
-    else:
-        chaves = _chaves_de_origem(con, row)
-        destino = next((c for c in chaves if envio.tem_registro(c)), chaves[0] if chaves else f"outbox:{row['id']}")
+        return row["entrega"]
+    chaves = _chaves_de_origem(con, row)
+    return next((c for c in chaves if envio.tem_registro(c)), chaves[0] if chaves else f"outbox:{row['id']}")
+
+
+def _resolver_chave(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, tuple[bool, str] | None]:
+    """Chave da entrega do item para a drenagem e a reconciliacao, ja organizada sob `exclusao_estado`."""
+    destino = row["entrega"] or f"outbox:{row['id']}"
     try:
-        dono, bloqueio = _organizar(con, destino, row["texto"], row["tipo"], row["origem"], row["oferta_id"])
+        with envio.exclusao_estado():
+            destino = _destino_do_item(con, row)
+            dono, bloqueio = _organizar(con, destino, row["texto"], row["tipo"], row["origem"], row["oferta_id"])
+            if bloqueio:
+                return destino, bloqueio
+            if dono is not None and dono != row["id"]:
+                atual = con.execute("SELECT desfecho, enviado_em FROM outbox WHERE id=?", (row["id"],)).fetchone()
+                if atual is not None and atual["enviado_em"] is None and atual["desfecho"] in (None, envio.DESFECHO_DUPLICATA):
+                    _descartar_copia(con, row["id"], _COPIA)
+                    return destino, envio.resultado(envio.DUPLICADO, "copia de item repetido descartada; a entrega pertence a outro item, nada enviado")
+            return destino, None
+    except envio.EstadoOcupado:
+        return destino, envio.resultado(envio.POSSE, "estado de envio ocupado por outro processo; item conservado na fila")
+    except sqlite3.Error as exc:
+        _desfazer(con)
+        return destino, envio.resultado(envio.ANTES_ENTER, f"{_BANCO_INDISPONIVEL} ({type(exc).__name__})")
     except (envio.DiarioIlegivel, OSError):
         return destino, envio.resultado(envio.ANTES_ENTER, "diario de envio ilegivel; item conservado na fila, nada enviado")
-    if bloqueio:
-        return destino, bloqueio
-    if dono is not None and dono != row["id"]:
-        atual = con.execute("SELECT desfecho, enviado_em FROM outbox WHERE id=?", (row["id"],)).fetchone()
-        if atual is not None and atual["enviado_em"] is None and atual["desfecho"] in (None, envio.DESFECHO_DUPLICATA):
-            _descartar_copia(con, row["id"], _COPIA)
-            return destino, envio.resultado(envio.DUPLICADO, "copia de item repetido descartada; a entrega pertence a outro item, nada enviado")
-    return destino, None
 
 
 def _gravar_resultado(con: sqlite3.Connection, row: sqlite3.Row, ok: bool, info: str) -> None:
@@ -422,22 +477,23 @@ def _gravar_resultado(con: sqlite3.Connection, row: sqlite3.Row, ok: bool, info:
     recente nem deixa `enviado_em` com desfecho contraditorio. Confirmacao comprovada corrige um encerramento feito no meio
     (descarte por revalidacao, alertas desligados, validade)."""
     oid = row["id"]
-    if ok:
-        marcas = ",".join("?" * len(_CORRIGIVEIS))
-        con.execute(f"UPDATE outbox SET enviado_em=?, ultimo_erro=NULL, desfecho='enviado' WHERE id=? AND enviado_em IS NULL "
-                    f"AND (desfecho IS NULL OR desfecho IN ({marcas}))", (agora(), oid, *_CORRIGIVEIS))
-    elif envio.e_incerto(info):
-        con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
-                    (envio.DESFECHO_INCERTO, info[:300], oid))
-    elif envio.codigo(info) == envio.DUPLICADO:
-        con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
-                    (envio.DESFECHO_DUPLICATA, info[:300], oid))
-    elif envio.sem_saldo(info):
-        con.execute("UPDATE outbox SET ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (info[:300], oid))
-    else:
-        con.execute("UPDATE outbox SET tentativas = tentativas + 1, ultimo_erro = ? WHERE id = ? AND enviado_em IS NULL AND desfecho IS NULL",
-                    (info[:300], oid))
-    con.commit()
+    with envio.exclusao_estado():
+        if ok:
+            marcas = ",".join("?" * len(_CORRIGIVEIS))
+            con.execute(f"UPDATE outbox SET enviado_em=?, ultimo_erro=NULL, desfecho='enviado' WHERE id=? AND enviado_em IS NULL "
+                        f"AND (desfecho IS NULL OR desfecho IN ({marcas}))", (agora(), oid, *_CORRIGIVEIS))
+        elif envio.e_incerto(info):
+            con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
+                        (envio.DESFECHO_INCERTO, info[:300], oid))
+        elif envio.codigo(info) == envio.DUPLICADO:
+            con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
+                        (envio.DESFECHO_DUPLICATA, info[:300], oid))
+        elif envio.sem_saldo(info):
+            con.execute("UPDATE outbox SET ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (info[:300], oid))
+        else:
+            con.execute("UPDATE outbox SET tentativas = tentativas + 1, ultimo_erro = ? WHERE id = ? AND enviado_em IS NULL AND desfecho IS NULL",
+                        (info[:300], oid))
+        con.commit()
 
 
 def _recuperar_do_diario(con: sqlite3.Connection, row: sqlite3.Row, chave: str) -> bool:

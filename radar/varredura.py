@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 import time
 from typing import Any, Callable
 
@@ -292,8 +293,11 @@ def processar_oferta(
         modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
         if not ok and not duplicado:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
-            outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
-                              ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
+            try:
+                outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
+                                  ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
+            except (sqlite3.Error, envio.EstadoOcupado) as exc:
+                print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
     alertas.registrar(
         con, oferta_id=oferta_id, produto=produto, loja=of.loja, vendedor=of.vendedor, cupom=cod_cupom,
         preco=calc["preco_final"], url=of.url, classe=classe, status=validacao, modo=modo, detalhe=f"{porque} | {msg[:120]}", agora=agora,

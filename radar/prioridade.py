@@ -455,9 +455,12 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
         modo = "duplicado"
     else:
         reg(c, "falha_envio", f"{motivo} | {info}")
-        outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
-                          ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
-        latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
+        try:
+            outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
+                              ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
+            latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
+        except (sqlite3.Error, envio.EstadoOcupado) as exc:
+            latencia.registrar("alerta_na_fila_erro", cid=c["id"], motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
         modo = "falha"
     alertas.registrar(con, oferta_id=c["oferta_id"], produto=c["produto"], loja=loja_c, vendedor=vend_c, cupom=c["cupom"], preco=c["preco_final"],
                       url=c["url"], classe=c["classe"], status=c["status_cupom"] or "", modo=modo, detalhe=f"{motivo} | {info if not ok else 'enviado'}", agora=agora)
