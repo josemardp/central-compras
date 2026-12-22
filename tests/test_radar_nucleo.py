@@ -245,6 +245,17 @@ class CicloTest(TempBase):
 
 
 class JobsTest(TempBase):
+    def test_agenda_coleta_sem_envio_nem_reenvio_de_fila(self):
+        cfg = jobs.carregar_config()["jobs"]
+        passos = [p["comando"] for job in cfg.values() for p in job["passos"]]
+        self.assertTrue(any("--so-12k" in c for c in passos))
+        self.assertTrue(any("varrer" in c and "--so" not in c for c in passos))
+        for comando in passos:
+            self.assertNotIn("--enviar-zap", comando)
+            if "varrer" in comando:
+                self.assertIn("--sem-enviar", comando)
+                self.assertNotIn("--sem-persistir", comando)
+
     def _cfg(self, passos, seguir=True):
         return {"jobs": {"t": {"trava": "t", "continuar_apos_falha": seguir, "passos": passos}}, "agendamentos": []}
 

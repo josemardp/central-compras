@@ -10,18 +10,18 @@ fuso: America/Sao_Paulo
 
 jobs:
   relatorios:
-    descricao: "Relatorio AR 12.000 BTU (ranking pelo total em 12x) enviado ao WhatsApp"
+    descricao: "Relatorio AR 12.000 BTU (ranking pelo total em 12x) apenas local"
     trava: relatorios
     continuar_apos_falha: true
     # 05/12/2026: robo e chuveiro comprados; sai o 18k. Fica so o 12k, ordenado pelo total em 12x sem juros.
-    # Para voltar algum: robos -> scripts/rastrear_robos_bf.py --enviar-zap ; chuveiro -> scripts/rastrear_chuveiro_bf.py --enviar-zap
+    # Relatorios sem envio. As varreduras tambem nao podem reenviar itens da fila.
     passos:
       - id: ares
-        comando: ["{python}", "scripts/rastrear_ares_bf.py", "--enviar-zap", "--so-12k"]
+        comando: ["{python}", "scripts/rastrear_ares_bf.py", "--so-12k"]
         timeout_min: 14
 
   varredura:
-    descricao: "Descoberta incremental de ofertas e cupons (fontes publicas) e alertas urgentes"
+    descricao: "Descoberta incremental de ofertas e cupons (fontes publicas) e classificacao local"
     trava: varredura
     continuar_apos_falha: false
     passos:
@@ -30,7 +30,7 @@ jobs:
         comando: ["{python}", "-m", "radar", "recuperar"]
         timeout_min: 2
       - id: varrer
-        comando: ["{python}", "-m", "radar", "varrer"]
+        comando: ["{python}", "-m", "radar", "varrer", "--sem-enviar"]
         timeout_min: 6
 
   # JANELA BLACK FRIDAY (26 a 30/11/2026): so o Promobit, deslocado 5 min da varredura normal. Usa a MESMA trava `varredura`: nunca roda em
@@ -41,7 +41,7 @@ jobs:
     continuar_apos_falha: false
     passos:
       - id: varrer_promobit
-        comando: ["{python}", "-m", "radar", "varrer", "--so", "promobit"]
+        comando: ["{python}", "-m", "radar", "varrer", "--sem-enviar", "--so", "promobit"]
         timeout_min: 4
 
 agendamentos:

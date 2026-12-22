@@ -104,7 +104,7 @@ class TarefaDedicadaTest(unittest.TestCase):
     def test_comando_le_so_o_promobit_e_nao_roda_a_recuperacao_de_relatorios(self):
         passos = self.cfg["jobs"]["varredura_promobit_bf"]["passos"]
         self.assertEqual(len(passos), 1)
-        self.assertEqual(passos[0]["comando"][-3:], ["varrer", "--so", "promobit"])
+        self.assertEqual(passos[0]["comando"][-4:], ["varrer", "--sem-enviar", "--so", "promobit"])
 
     def test_script_do_windows_tem_inicio_fim_expiracao_e_nao_sobrepoe_instancias(self):
         sc = agenda_windows._script_aplicar(self.ag, "python.exe", "C:/x", caminhos.backups_dir() / "x.xml")
