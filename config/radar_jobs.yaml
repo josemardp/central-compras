@@ -52,7 +52,7 @@ agendamentos:
     limite_execucao_min: 60        # antes era 10 min: a rodada de 20/11 14:34 levou 11,5 min e foi morta
     iniciar_se_perdida: true
     recuperar_ate_horas: 6          # varredura recupera o slot perdido se ainda faltar menos de 6 h (21/11: StartWhenAvailable falhou)
-    habilitada: true
+    habilitada: false       # 22/12/2026: ar Elgin 12k comprado; rastreador desligado a pedido do Josemar
 
   - tarefa: "Central Compras - Radar Varredura"
     job: varredura

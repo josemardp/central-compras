@@ -9,6 +9,7 @@ Atualizado em 22/12/2026. Separação do motor e dos dados em 11/12/2026 (`T-CP-
 
 ## Radar de ofertas em várias fontes
 
+- **22/12/2026, tarde.** Rastreador de ar-condicionado desligado: compra feita. O agendamento `relatorios` ficou com `habilitada: false`. Nas outras máquinas, rodar `python -m radar agendar --aplicar --job relatorios` depois do `git pull`. A varredura geral continua.
 - **22/12/2026.** Agendamentos sem envio por WhatsApp. Em `config/radar_jobs.yaml`, o rastreador de ar-condicionado preserva o relatório local de 12.000 BTU. As varreduras usam `--sem-enviar` para registrar ofertas sem entregar alertas nem reenviar a fila. O Agendador continua chamando os mesmos jobs. O desligamento dos alertas locais é por máquina (`python -m radar ativacao --desligar`).
 - Validação de 22/12 em cópia dos arquivos versionados: passaram os 475 testes de `test_radar*.py` e os 10 de `test_secret_scan.py`. O teste da tarefa do Promobit agora exige a opção de coleta sem envio. As três linhas de comando foram verificadas com execução simulada.
 
