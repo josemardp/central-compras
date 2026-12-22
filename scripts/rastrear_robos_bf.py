@@ -1211,6 +1211,11 @@ def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: st
         ids = _ids_proprios(st)
         conta_h = envio.hash_id(esperado)
 
+        # S02-R8: ja com a trava do envio, reorganiza a entrega (chaves equivalentes e situacao da fila) antes de ler o diario
+        bloqueio = envio.conferir()
+        if bloqueio:
+            return (*bloqueio, False)
+
         # Tentativa anterior da mesma entrega: nunca disparar de novo sem desfecho; so ler o canal.
         try:
             ant = envio.situacao(chave_envio)
@@ -1274,8 +1279,16 @@ def _enviar_na_porta(porta, esperado: str | None, mensagem: str, chave_envio: st
             return sem_tempo()
         ref = {"msg": suf, "alvo_h": envio.hash_id(alvo), "hash_texto": h, "ent_h": ent_h, "conta_h": conta_h}
         try:
-            envio.marcar(chave_envio, "tentativa", **ref)
-        except OSError:
+            with envio.exclusao_estado():      # conferir e registrar a tentativa sao um passo so (sem IO externo aqui)
+                bloqueio = envio.conferir()
+                if bloqueio:
+                    return (*bloqueio, False)
+                agora_reg = envio.situacao(chave_envio)
+                if agora_reg and agora_reg.get("estado") in envio.PENDENTE | envio.CONFIRMADOS | {envio.CONTESTADO} \
+                        and envio.mesma_entrega(agora_reg, chave_envio, ent_h, h):
+                    return (*envio.resultado(envio.INCERTO, "a entrega ganhou disparo registrado durante o preparo; nada enviado"), False)
+                envio.marcar(chave_envio, "tentativa", **ref)
+        except (OSError, envio.DiarioIlegivel):
             return (*envio.resultado(envio.ANTES_ENTER, "diario de envio indisponivel; nada foi enviado"), False)
         registrou = True
 

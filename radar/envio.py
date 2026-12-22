@@ -53,6 +53,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -200,6 +201,20 @@ def exclusao_estado(espera_s: float | None = 15.0):
             rlock.release()
 
 
+def _sob_exclusao(fn):
+    """Leitura do estado sob a mesma exclusao da gravacao (S02-R8): no Windows um leitor com o arquivo aberto derruba o
+    `os.replace` de quem grava. Estado ocupado alem da espera vale como diario ilegivel (bloqueia)."""
+    @functools.wraps(fn)
+    def com_trava(*args, **kwargs):
+        try:
+            with exclusao_estado():
+                return fn(*args, **kwargs)
+        except EstadoOcupado as exc:
+            raise DiarioIlegivel("estado de envio ocupado") from exc
+
+    return com_trava
+
+
 def resultado(codigo: str, motivo: str) -> tuple[bool, str]:
     assert codigo in CODIGOS, codigo
     return codigo == CONFIRMADO, f"[{codigo}] {motivo}"
@@ -271,6 +286,35 @@ def chamada():
 
 def chamada_atual() -> str | None:
     return _CHAMADA.get()
+
+
+# ------------------------------------------------------------------ conferencia no ponto do disparo (S02-R8)
+_CONFERENCIA: contextvars.ContextVar[Callable[[], tuple[bool, str] | None] | None] = contextvars.ContextVar("conferencia_envio", default=None)
+
+
+@contextmanager
+def conferencia(fn: Callable[[], tuple[bool, str] | None]):
+    """Quem tem a fila diz como reconferir a entrega (todas as chaves equivalentes e a situacao do item). O canal chama
+    `conferir` ja com a trava do envio, porque a decisao tomada antes de entrar nele pode ter envelhecido."""
+    token = _CONFERENCIA.set(fn)
+    try:
+        yield
+    finally:
+        _CONFERENCIA.reset(token)
+
+
+def conferir() -> tuple[bool, str] | None:
+    """None libera; senao e o resultado que substitui o disparo. So SQLite e diario locais; falha bloqueia."""
+    fn = _CONFERENCIA.get()
+    if fn is None:
+        return None
+    try:
+        with exclusao_estado():
+            return fn()
+    except EstadoOcupado:
+        return resultado(POSSE, "estado de envio ocupado por outro processo; nada enviado")
+    except Exception as exc:  # noqa: BLE001 - sem conferir a fila nao se dispara
+        return resultado(ANTES_ENTER, f"fila ou equivalencias nao verificaveis ({type(exc).__name__}); nada enviado")
 
 
 # ------------------------------------------------------------------ prazo (o envio nunca consome o tempo da coleta)
@@ -368,7 +412,14 @@ def _gravar_atomico(arq, conteudo: str | bytes) -> None:
         f.write(dados)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, arq)
+    for resta in range(100, -1, -1):
+        try:
+            os.replace(tmp, arq)
+            return
+        except PermissionError:      # Windows: leitor de fora (antivirus, painel) com o destino aberto
+            if not resta:
+                raise
+            threading.Event().wait(0.02)
 
 
 # ------------------------------------------------------------------ testemunha SQLite (S02-R3)
@@ -413,6 +464,7 @@ def _sombra_ler(chave_envio: str | None = None) -> list[dict[str, Any]]:
         raise DiarioIlegivel("testemunha SQLite do diario ilegivel") from exc
 
 
+@_sob_exclusao
 def _todos_registros(chave_envio: str | None = None) -> list[dict[str, Any]]:
     """Registros do diario E da testemunha SQLite (sem repetir o mesmo registro), para quem precisa do historico inteiro: perder
     `envios.jsonl` nao apaga o que a testemunha duravel guarda. LEVANTA DiarioIlegivel."""
@@ -446,14 +498,82 @@ def _reparar_cauda(arq) -> None:
     _gravar_atomico(arq, dados + b"\n" if completo else dados[:i + 1])
 
 
+def _registros_por_chave() -> dict[str, list[dict[str, Any]]]:
+    """Tudo o que as tres testemunhas guardam, por chave. LEVANTA DiarioIlegivel."""
+    por: dict[str, list[dict[str, Any]]] = {}
+    for k, v in _ler_pendentes().items():
+        if isinstance(v, dict):
+            por.setdefault(k, []).append({**v, "chave": k})
+    for r in reversed(_todos_registros()):
+        por.setdefault(r["chave"], []).append(r)
+    return por
+
+
+def _com_origem(reg: dict[str, Any], por: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Copia sem identidade propria (sem `msg`, `origem_prova` nem `item_fila`) ganha `origem_prova` enquanto a cadeia
+    `herdado_de` ainda e legivel, com a mesma regra de `outbox._identidade`. Elo ausente ou ciclo: nada se inventa."""
+    if not reg.get("herdado_de") or reg.get("msg") or reg.get("origem_prova") or reg.get("item_fila") is not None:
+        return reg
+    vistos, ant = {reg.get("chave")}, reg["herdado_de"]
+    while ant not in vistos:
+        vistos.add(ant)
+        regs = [r for r in por.get(ant, ()) if not reg.get("ent_h") or not r.get("ent_h") or r["ent_h"] == reg["ent_h"]]
+        if not regs:
+            return reg
+        for r in regs:
+            if r.get("msg"):
+                return {**reg, "origem_prova": f"msg:{r['msg']}"}
+            if r.get("origem_prova"):
+                return {**reg, "origem_prova": r["origem_prova"]}
+            if r.get("item_fila") is not None:
+                return {**reg, "origem_prova": f"item:{r['item_fila']}"}
+        prox = next((r["herdado_de"] for r in regs if r.get("herdado_de")), None)
+        if not prox:
+            return {**reg, "origem_prova": f"chave:{ant}"}
+        ant = prox
+    return reg
+
+
+def _consolidar_testemunhas(pend: dict[str, Any], por: dict[str, list[dict[str, Any]]]) -> None:
+    """Grava a origem na lista e na testemunha SQLite ANTES de qualquer raiz ser removida. LEVANTA em falha."""
+    novo = {}
+    for k, v in pend.items():
+        if not isinstance(v, dict):
+            novo[k] = v
+            continue
+        base = {**v, "chave": k}
+        if not any(base.get(c) is not None for c in ORIGEM_CAMPOS):      # lista anterior a S02-R7 nao guardava o elo
+            elo = next((r["herdado_de"] for r in por.get(k, ()) if r.get("herdado_de")), None)
+            if elo:
+                base["herdado_de"] = elo
+        novo[k] = {a: b for a, b in _com_origem(base, por).items() if a != "chave"}
+    if novo != pend:
+        _gravar_atomico(_arq_pendentes(), json.dumps(novo, ensure_ascii=False, sort_keys=True))
+    con = _sombra()
+    if con is None:
+        return
+    try:
+        with con:
+            for rid, dados in con.execute("SELECT id, dados FROM registros").fetchall():
+                reg = json.loads(dados)
+                consolidado = _com_origem(reg, por)
+                if consolidado is not reg:
+                    con.execute("UPDATE registros SET dados=? WHERE id=?", (json.dumps(consolidado, ensure_ascii=False), rid))
+    finally:
+        con.close()
+
+
 def _compactar() -> None:
     """Reescreve o diario sem perder nenhuma pendencia: mantem todos os registros de chaves pendentes e o ultimo registro
     das resolvidas nos ultimos 30 dias. Se nao der para ler com seguranca, nao compacta."""
     try:
         regs = _ler_registros()
         pend = _ler_pendentes()
-    except DiarioIlegivel:
-        return
+        por = _registros_por_chave()
+        _consolidar_testemunhas(pend, por)
+    except (DiarioIlegivel, sqlite3.Error, ValueError, OSError):
+        return                      # sem consolidar a origem, nenhuma raiz e removida
+    regs = [_com_origem(r, por) for r in regs]
     ultimo_por: dict[str, dict[str, Any]] = {}
     for r in regs:
         ultimo_por[r["chave"]] = r
@@ -529,6 +649,11 @@ def marcar(chave_envio: str, estado: str, **campos: Any) -> None:
             ent_h_ref = campos.get("ent_h") or ref.get("ent_h")
             ref.update(_origem_anterior(chave_envio, anterior, ent_h_ref))
         ref.update({k: v for k, v in campos.items() if v is not None})
+        if ref.get("herdado_de") and estado != "tentativa":
+            try:
+                ref = {k: v for k, v in _com_origem({**ref, "chave": chave_envio}, _registros_por_chave()).items() if k != "chave"}
+            except DiarioIlegivel:
+                pass                # sem leitura nao se consolida; a copia continua apontando a cadeia
         reg = {"ts": marca_tempo(), "chave": chave_envio, "estado": estado, **ref}
         if _CHAMADA.get():
             reg["chamada"] = _CHAMADA.get()
@@ -561,6 +686,7 @@ def _desde_desfecho(regs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return acum
 
 
+@_sob_exclusao
 def situacao(chave_envio: str) -> dict[str, Any] | None:
     """Estado atual da chave, sem janela de tempo, combinando as tres testemunhas. Pendente em qualquer uma = pendente;
     confirmado em qualquer uma (e nenhuma pendente) = confirmado. `conflito=True` quando as referencias da tentativa pendente
@@ -595,6 +721,7 @@ def situacao(chave_envio: str) -> dict[str, Any] | None:
     return base
 
 
+@_sob_exclusao
 def pendentes() -> list[dict[str, Any]]:
     """Chaves sem desfecho comprovado (para a reconciliacao somente leitura)."""
     chaves = set(_ler_pendentes())
@@ -775,6 +902,7 @@ def herdar(nova: str, antiga: str, ent_h: str) -> bool:
         return True
 
 
+@_sob_exclusao
 def msg_reivindicada(chave_envio: str, msg: str | None, alvo_h: str | None) -> str | None:
     """Outra entrega (outra chave) ja registrou ESTA mesma mensagem do chat (pendente ou confirmada)? Uma mensagem so prova
     uma entrega. Copias herdadas da mesma entrega (qualquer cadeia de heranca) nao contam. Devolve a chave concorrente."""

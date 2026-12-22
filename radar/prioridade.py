@@ -437,8 +437,8 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
     from . import envio
 
     entrega = f"candidato:{c['id']}"
-    bloqueio = outbox.adotar_legado(con, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=c["oferta_id"])
-    ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, c["mensagem"], entrega)
+    ok, info = outbox.entregar(con, enviar_fn, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega,
+                               oferta_id=c["oferta_id"])
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
@@ -459,7 +459,7 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
             outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
                               ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
             latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
-        except (sqlite3.Error, envio.EstadoOcupado) as exc:
+        except (sqlite3.Error, OSError) as exc:
             latencia.registrar("alerta_na_fila_erro", cid=c["id"], motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
         modo = "falha"
     alertas.registrar(con, oferta_id=c["oferta_id"], produto=c["produto"], loja=loja_c, vendedor=vend_c, cupom=c["cupom"], preco=c["preco_final"],

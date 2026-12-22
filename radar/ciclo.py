@@ -108,6 +108,7 @@ def executar_ciclo(
             try:
                 historico.registrar_observacao(con, origem, atual, degradada)
             except Exception as exc:  # noqa: BLE001
+                outbox._desfazer(con)
                 _aviso(f"nao consegui registrar no banco: {exc}")
 
     if not enviar_zap:
@@ -119,8 +120,10 @@ def executar_ciclo(
     # Identidade da entrega por origem e conteudo, levada ate a fila: a mesma mensagem nunca e disparada duas vezes.
     entrega = f"relatorio:{origem}:{envio.hash_texto(mensagem)}"
     # Item antigo da fila com este conteudo (esquema anterior, sem identidade): adota a identidade e herda a prova ANTES de disparar.
-    bloqueio = outbox.adotar_legado(con, texto=mensagem, origem=origem, tipo="relatorio", entrega=entrega) if con is not None else None
-    ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, mensagem, entrega)
+    # S02-R8: sem banco nao ha como verificar a fila: a coleta ja foi gravada e nada e disparado (uma nova tentativa de abrir)
+    if con is None:
+        con = _abrir_banco()
+    ok, info = outbox.entregar(con, enviar_fn, texto=mensagem, origem=origem, tipo="relatorio", entrega=entrega)
     try:
         from . import latencia
         latencia.registrar("envio_relatorio", origem=origem, ok=bool(ok), duplicado=(not ok and envio.codigo(info) == envio.DUPLICADO) or None,
@@ -140,7 +143,7 @@ def executar_ciclo(
                 _aviso(f"{rotulo}: resultado incerto; registrado na fila SEM reenvio automatico ({info})")
             else:
                 _aviso(f"{rotulo}: mensagem na fila para reenvio ({info})")
-        except (sqlite3.Error, envio.EstadoOcupado) as exc:
+        except (sqlite3.Error, OSError) as exc:
             _aviso(f"{rotulo}: falha ao gravar fila ({type(exc).__name__}); envio encerrado ({info})")
     if (ok or duplicado) and con is not None:
         try:

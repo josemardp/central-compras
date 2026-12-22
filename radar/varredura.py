@@ -286,8 +286,7 @@ def processar_oferta(
         from . import envio
 
         entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
-        bloqueio = outbox.adotar_legado(con, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id)
-        ok, info = bloqueio if bloqueio else envio.chamar(enviar_fn, msg, entrega)
+        ok, info = outbox.entregar(con, enviar_fn, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id)
         # S02-R5 (B6): `[duplicado]` (conteudo ja no chat por outra entrega) nao e falha do canal e nao volta a fila
         duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
         modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
@@ -296,7 +295,7 @@ def processar_oferta(
             try:
                 outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
                                   ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
-            except (sqlite3.Error, envio.EstadoOcupado) as exc:
+            except (sqlite3.Error, OSError) as exc:
                 print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
     alertas.registrar(
         con, oferta_id=oferta_id, produto=produto, loja=of.loja, vendedor=of.vendedor, cupom=cod_cupom,
@@ -367,7 +366,12 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
     # Alertas desligados (kill switch ou nunca ativados): o que esperava na fila NAO pode sair. So relatorios continuam sendo reenviados.
     al = regras.get("alertas", {})
     if persistir and not (al.get("enviar") and al.get("homologado_em")):
-        n_desc = outbox.descartar_alertas(con, "alertas desligados na configuracao")
+        try:
+            n_desc = outbox.descartar_alertas(con, "alertas desligados na configuracao")
+        except (sqlite3.Error, OSError) as exc:      # a fila com defeito nao derruba a coleta
+            n_desc = 0
+            total["fila_erro"] = type(exc).__name__
+            print(f"[fila] descarte de alertas falhou ({type(exc).__name__}); coleta continua")
         if n_desc:
             print(f"[fila] {n_desc} alerta(s) que esperavam envio foram descartados: alertas desligados")
     for fid, fcfg in fontes.items():
