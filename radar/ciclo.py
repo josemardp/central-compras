@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import db, envio, historico, maquina, outbox
+from . import alertas, db, envio, historico, maquina, outbox
 
 
 def _aviso(msg: str) -> None:
@@ -151,7 +151,7 @@ def executar_ciclo(
         except Exception as exc:  # noqa: BLE001
             _aviso(f"{rotulo}: conciliacao da fila falhou ({type(exc).__name__}); nada reenviado")
         try:
-            for _id, ok_r, info_r in outbox.drenar(con, enviar_fn):
+            for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, alertas_ligados=alertas.ligados_agora):
                 print(f"[ZAP-REENVIO] id={_id} ok={ok_r} | {info_r}")
         except Exception as exc:  # noqa: BLE001 - o relatorio ja saiu; a fila fica para a proxima rodada
             _aviso(f"{rotulo}: reenvio da fila falhou ({type(exc).__name__}); itens continuam na fila")

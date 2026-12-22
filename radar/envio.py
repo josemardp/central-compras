@@ -9,6 +9,7 @@ O canal continua devolvendo a tupla `(ok, info)` que todos os consumidores ja us
     [destino_ambiguo]     conta logada diferente da esperada, ou destino fora da identidade da conta
     [falha_antes_envio]   recusa comprovadamente anterior ao disparo (diario ilegivel, id invalido etc.)
     [posse_ocupada]       trava de envio ou posse da aba indisponivel (ocupada, auxiliar ausente, sem resposta)
+    [item_retirado]       a entrega saiu da fila (ou os alertas foram desligados) antes do disparo; nao volta a fila
     [incerto]             o disparo pode ter acontecido sem confirmacao: NUNCA repetir automaticamente
 
 `ok=True` so com `[confirmado]`. Resultado incoerente (ex.: `(True, "[incerto] ...")`) vira `[incerto]` em `chamar`.
@@ -77,9 +78,10 @@ ANTES_ENTER = "falha_antes_envio"
 POSSE = "posse_ocupada"
 INCERTO = "incerto"
 DUPLICADO = "duplicado"
-CODIGOS = (CONFIRMADO, SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, INCERTO, DUPLICADO)
+RETIRADO = "item_retirado"
+CODIGOS = (CONFIRMADO, SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, INCERTO, DUPLICADO, RETIRADO)
 # Comprovadamente antes do disparo: nada saiu (DUPLICADO tambem nao dispara, mas nao deve ser repetido).
-ANTES_DO_ENTER = frozenset({SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, DUPLICADO})
+ANTES_DO_ENTER = frozenset({SESSAO, TEMPO, DESTINO_AUSENTE, DESTINO_AMBIGUO, ANTES_ENTER, POSSE, DUPLICADO, RETIRADO})
 
 DESFECHO_INCERTO = "incerto_aguarda_reconciliacao"
 DESFECHO_DUPLICATA = "descartado_duplicata"
@@ -534,7 +536,43 @@ def _com_origem(reg: dict[str, Any], por: dict[str, list[dict[str, Any]]]) -> di
     return reg
 
 
-def _consolidar_testemunhas(pend: dict[str, Any], por: dict[str, list[dict[str, Any]]]) -> None:
+def _sem_origem(reg: dict[str, Any]) -> bool:
+    return all(reg.get(c) is None for c in ORIGEM_CAMPOS)
+
+
+def _origem_da_tentativa(reg: dict[str, Any], anteriores: list[dict[str, Any]]) -> dict[str, Any]:
+    """Origem gravada nos registros anteriores da MESMA chave e da mesma tentativa, do mais novo para o mais antigo (S02-R9).
+    Outro conteudo, outra mensagem ou o comeco/fim de outra tentativa encerram a busca: nada se inventa."""
+    for r in reversed(anteriores):
+        if r.get("estado") in ("tentativa", "abortado") or any(reg.get(c) and r.get(c) and reg[c] != r[c] for c in ("ent_h", "msg")):
+            break
+        if not _sem_origem(r):
+            return {c: r[c] for c in ORIGEM_CAMPOS if r.get(c) is not None}
+    return {}
+
+
+def _com_origem_propria(regs: list[dict[str, Any]], outros: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Registros de uma testemunha, em ordem, com a origem da propria chave (a raiz regravada pela S02-R6 nao a repetia). O
+    ultimo registro de cada chave tambem consulta a outra testemunha."""
+    hist: dict[str, list[dict[str, Any]]] = {}
+    outro: dict[str, list[dict[str, Any]]] = {}
+    for r in outros:
+        outro.setdefault(r["chave"], []).append(r)
+    ultimo = {r["chave"]: i for i, r in enumerate(regs)}
+    saida = []
+    for i, r in enumerate(regs):
+        ch = r["chave"]
+        if _sem_origem(r) and r.get("estado") not in ("tentativa", "abortado"):
+            achada = _origem_da_tentativa(r, hist.get(ch, [])) or (_origem_da_tentativa(r, outro.get(ch, [])) if ultimo[ch] == i else {})
+            if achada:
+                r = {**r, **achada}
+        hist.setdefault(ch, []).append(r)
+        saida.append(r)
+    return saida
+
+
+def _consolidar_testemunhas(pend: dict[str, Any], por: dict[str, list[dict[str, Any]]], diario: list[dict[str, Any]],
+                            sombra: list[dict[str, Any]]) -> None:
     """Grava a origem na lista e na testemunha SQLite ANTES de qualquer raiz ser removida. LEVANTA em falha."""
     novo = {}
     for k, v in pend.items():
@@ -542,10 +580,12 @@ def _consolidar_testemunhas(pend: dict[str, Any], por: dict[str, list[dict[str, 
             novo[k] = v
             continue
         base = {**v, "chave": k}
-        if not any(base.get(c) is not None for c in ORIGEM_CAMPOS):      # lista anterior a S02-R7 nao guardava o elo
-            elo = next((r["herdado_de"] for r in por.get(k, ()) if r.get("herdado_de")), None)
-            if elo:
-                base["herdado_de"] = elo
+        if _sem_origem(base):      # lista anterior a S02-R7 nao guardava a origem, nem da copia (elo) nem da raiz (item da fila)
+            for regs in (diario, sombra):
+                achada = _origem_da_tentativa(base, [r for r in regs if r["chave"] == k])
+                if achada:
+                    base.update(achada)
+                    break
         novo[k] = {a: b for a, b in _com_origem(base, por).items() if a != "chave"}
     if novo != pend:
         _gravar_atomico(_arq_pendentes(), json.dumps(novo, ensure_ascii=False, sort_keys=True))
@@ -554,9 +594,9 @@ def _consolidar_testemunhas(pend: dict[str, Any], por: dict[str, list[dict[str, 
         return
     try:
         with con:
-            for rid, dados in con.execute("SELECT id, dados FROM registros").fetchall():
-                reg = json.loads(dados)
-                consolidado = _com_origem(reg, por)
+            linhas = [(rid, json.loads(dados)) for rid, dados in con.execute("SELECT id, dados FROM registros ORDER BY id").fetchall()]
+            for (rid, reg), proprio in zip(linhas, _com_origem_propria([r for _i, r in linhas], diario)):
+                consolidado = _com_origem(proprio, por)
                 if consolidado is not reg:
                     con.execute("UPDATE registros SET dados=? WHERE id=?", (json.dumps(consolidado, ensure_ascii=False), rid))
     finally:
@@ -570,10 +610,11 @@ def _compactar() -> None:
         regs = _ler_registros()
         pend = _ler_pendentes()
         por = _registros_por_chave()
-        _consolidar_testemunhas(pend, por)
+        sombra = _sombra_ler()
+        _consolidar_testemunhas(pend, por, regs, sombra)
     except (DiarioIlegivel, sqlite3.Error, ValueError, OSError):
         return                      # sem consolidar a origem, nenhuma raiz e removida
-    regs = [_com_origem(r, por) for r in regs]
+    regs = [_com_origem(r, por) for r in _com_origem_propria(regs, sombra)]
     ultimo_por: dict[str, dict[str, Any]] = {}
     for r in regs:
         ultimo_por[r["chave"]] = r

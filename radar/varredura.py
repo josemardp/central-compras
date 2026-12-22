@@ -130,7 +130,7 @@ def _upsert_oferta(con, of: Oferta, produto: str | None, cupom: cupons.Cupom | N
 def processar_oferta(
     con, of: Oferta, cat: dict[str, Any], regras: dict[str, Any], enviar_fn: Callable[[str], tuple[bool, str]] | None,
     agora: dt.datetime, persistir: bool = True, diferir: bool = False,
-    verificar_loja: Callable[..., dict[str, Any]] | None = None,
+    verificar_loja: Callable[..., dict[str, Any]] | None = None, alertas_ligados: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Interpreta uma oferta. Retorna um resumo (para logs e testes).
 
@@ -286,15 +286,17 @@ def processar_oferta(
         from . import envio
 
         entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
-        ok, info = outbox.entregar(con, enviar_fn, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id)
+        ok, info = outbox.entregar(con, enviar_fn, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id,
+                                   alertas_ligados=alertas_ligados)
         # S02-R5 (B6): `[duplicado]` (conteudo ja no chat por outra entrega) nao e falha do canal e nao volta a fila
         duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
         modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
-        if not ok and not duplicado:
+        if not ok and not duplicado and envio.codigo(info) != envio.RETIRADO:
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
             try:
                 outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
-                                  ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
+                                  ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)),
+                                  alertas_ligados=alertas_ligados)
             except (sqlite3.Error, OSError) as exc:
                 print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
     alertas.registrar(
@@ -425,7 +427,8 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
             _to = time.perf_counter()
             try:
                 r = processar_oferta(con, of, cat, regras, enviar_fn, agora, persistir, diferir=persistir,
-                                    verificar_loja=_verificar_loja if (usar_lojas and persistir) else None)
+                                    verificar_loja=_verificar_loja if (usar_lojas and persistir) else None,
+                                    alertas_ligados=alertas.ligados_agora)
                 _tot = (time.perf_counter() - _to) * 1000
                 t_classif.append(max(_tot - (r.get("t_candidato_ms") or 0.0), 0.0))
                 if r.get("t_candidato_ms") is not None:
@@ -473,7 +476,8 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
         if enviar_fn is not None and persistir:
             try:
                 revalidar = revalidar_oferta if regras.get("alertas", {}).get("revalidar_antes_de_enviar", True) else None
-                for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora):
+                for _id, ok_r, info_r in outbox.drenar(con, enviar_fn, revalidar=lambda oid: revalidar(con, oid) if revalidar else (False, "revalidacao desligada"), agora_dt=agora,
+                                                         alertas_ligados=alertas.ligados_agora):
                     print(f"[fila] id={_id} ok={ok_r} | {info_r}")
             except Exception as exc:  # noqa: BLE001
                 total["fila_erro"] = type(exc).__name__
@@ -484,7 +488,8 @@ def executar(enviar: bool = True, persistir: bool = True, verbose: bool = False,
             _td = time.perf_counter()
             revalidar_ligada = regras.get("alertas", {}).get("revalidar_antes_de_enviar", True)
             decisoes = prioridade.despachar(con, regras, enviar_fn, agora,
-                                            revalidar=(lambda oid: revalidar_oferta(con, oid)) if revalidar_ligada else None)
+                                            revalidar=(lambda oid: revalidar_oferta(con, oid)) if revalidar_ligada else None,
+                                            alertas_ligados=alertas.ligados_agora)
             for d in decisoes:
                 if d.get("id"):
                     print(f"[prioridade] #{d['id']} {d['produto']} {d['classe']} pontuacao {d['score']:.0f} -> {d['estado']}: {d['motivo']}")

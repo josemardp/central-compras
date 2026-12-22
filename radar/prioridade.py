@@ -242,7 +242,7 @@ def suprimido_pronto_para_reavaliar(con: sqlite3.Connection, oferta_id: int, reg
 
 def despachar(
     con: sqlite3.Connection, regras: dict[str, Any], enviar_fn: Callable[[str], tuple[bool, str]] | None, agora: dt.datetime | None = None,
-    *, revalidar: Callable[[int], tuple[bool, str]] | None = None,
+    *, revalidar: Callable[[int], tuple[bool, str]] | None = None, alertas_ligados: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Rankeia os candidatos pendentes e decide. Retorna a lista de decisoes (para log, relatorio e testes)."""
     agora = agora or dt.datetime.now()
@@ -394,7 +394,7 @@ def despachar(
         n_crit_ciclo += 1 if critica else 0
         n_ciclo += 0 if critica else 1
         selecionados.append(c)
-        if _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) == "duplicado":
+        if _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados) == "duplicado":
             # S02-R6 (M2): nada saiu (o conteudo ja estava no chat); a vaga volta para o proximo candidato desta varredura
             usados[orc] -= 1
             n_crit_ciclo -= 1 if critica else 0
@@ -419,7 +419,7 @@ def despachar(
     return decisoes
 
 
-def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
+def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados=None) -> str:
     """Entrega um candidato selecionado. Devolve o modo registrado: 'sombra', 'real', 'duplicado' ou 'falha'."""
     motivo = f"orcamento:{orc}"
     loja_c, vend_c = _loja_e_vendedor(con, c)
@@ -438,7 +438,7 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
 
     entrega = f"candidato:{c['id']}"
     ok, info = outbox.entregar(con, enviar_fn, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega,
-                               oferta_id=c["oferta_id"])
+                               oferta_id=c["oferta_id"], alertas_ligados=alertas_ligados)
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
@@ -456,9 +456,11 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg) -> str:
     else:
         reg(c, "falha_envio", f"{motivo} | {info}")
         try:
-            outbox.enfileirar(con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
-                              ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)))
-            latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
+            # S02-R9: alerta retirado (ou desligado) durante a espera nao e falha comum do canal: nao volta a fila
+            if envio.codigo(info) != envio.RETIRADO and outbox.enfileirar(
+                    con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
+                    ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)), alertas_ligados=alertas_ligados):
+                latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
         except (sqlite3.Error, OSError) as exc:
             latencia.registrar("alerta_na_fila_erro", cid=c["id"], motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
         modo = "falha"

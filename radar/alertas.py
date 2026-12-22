@@ -187,6 +187,17 @@ def decidir(
     return "enviar", "ok"
 
 
+def ligados_agora() -> bool:
+    """Os alertas estao ligados NESTE momento? Relido no ponto do disparo (S02-R9). Configuracao ilegivel vale como desligado."""
+    from . import ranking
+
+    try:
+        cfg = ranking.carregar_regras().get("alertas") or {}
+    except Exception:  # noqa: BLE001 - na duvida, alerta nao sai
+        return False
+    return bool(cfg.get("enviar") and cfg.get("homologado_em"))
+
+
 def registrar(
     con: sqlite3.Connection, *, oferta_id: int | None, produto: str, loja: str | None, vendedor: str | None,
     cupom: str | None, preco: float, url: str | None, classe: str, status: str, modo: str, detalhe: str,

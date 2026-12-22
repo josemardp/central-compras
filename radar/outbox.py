@@ -36,6 +36,11 @@ S02-R8 (parecer da S02-R7): (1) origem (`entregar`) e fila (`drenar`) reconferem
 com a trava do envio, e junto do registro da tentativa (`envio.conferencia`). (2) sem banco ou sem as equivalentes nada dispara.
 (3) linha encerrada depois de lida nao sai. (4) o fechamento organiza com qualquer prova e respeita o bloqueio. (5) toda
 escrita passa por `_transacao`: falha desfaz.
+S02-R9 (parecer da S02-R8): (1) a organizacao e a reconferencia usam tambem uma conexao nova (`_visao_atual`): cursor ou transacao
+de leitura aberta por quem chama nao esconde o que outra execucao gravou. (2) o registro da `tentativa` no diario e o ponto sem
+volta: o descarte por revalidacao le o diario sob a mesma trava e nao se conclui com disparo registrado. (3) alerta desligado nao
+sai nem e recriado, mesmo com o descarte falhando (`alertas_ligados`, relido no disparo; `[item_retirado]`); relatorio segue.
+(4) leitura parcial do diario nunca encerra um item: ele espera nova conferencia, sem sair vencido.
 """
 
 from __future__ import annotations
@@ -44,9 +49,10 @@ import contextlib
 import datetime as dt
 import time
 import sqlite3
+from pathlib import Path
 from typing import Any, Callable
 
-from . import envio
+from . import db, envio
 from .db import agora
 
 MAX_TENTATIVAS = 6
@@ -83,15 +89,36 @@ def _transacao(con: sqlite3.Connection):
         raise
 
 
+@contextlib.contextmanager
+def _visao_atual(con: sqlite3.Connection):
+    """Conexao nova para o mesmo arquivo. A de quem chama pode estar presa numa fotografia antiga (cursor ou `BEGIN` aberto no
+    WAL), sem que `in_transaction` mostre. Banco em memoria e so desta conexao: usa ela mesma. LEVANTA sqlite3.Error."""
+    arq = next((r[2] for r in con.execute("PRAGMA database_list").fetchall() if r[1] == "main"), "")
+    if not arq:
+        yield con
+        return
+    nova = db._conectar(Path(arq))
+    try:
+        yield nova
+    finally:
+        nova.close()
+
+
 def enfileirar(
     con: sqlite3.Connection, texto: str, origem: str, erro: str, *, tipo: str = "relatorio",
     ttl_min: float | None = None, oferta_id: int | None = None, agora_dt: dt.datetime | None = None, entrega: str | None = None,
+    alertas_ligados: Callable[[], bool] | None = None,
 ) -> int:
+    """Devolve o id do item, ou 0 quando o alerta nao entra na fila porque os alertas foram desligados."""
     agora_dt = agora_dt or dt.datetime.now()
     if ttl_min is None:
         ttl_min = TTL_ALERTA_MIN if tipo == "alerta" else TTL_RELATORIO_H * 60
     desfecho = envio.desfecho_na_fila(erro)
     with envio.exclusao_estado():
+        # Sob a mesma trava do descarte: ou o desligamento e visto aqui, ou o descarte vera este item. O `[incerto]` ja disparou
+        # e entra como registro bloqueado.
+        if tipo == "alerta" and desfecho is None and alertas_ligados is not None and not alertas_ligados():
+            return 0
         if entrega:   # a mesma entrega nao vira um segundo item (o relatorio repetido nao duplica a fila)
             # S02-R5 (B6): a copia ja descartada tambem conta, mas so para um novo `[duplicado]` (S02-R6, C3): falha comum ou
             # `[incerto]` da mesma entrega nunca e engolida pela linha descartada
@@ -127,14 +154,15 @@ def _fechar_com_diario(con: sqlite3.Connection, rows: list[sqlite3.Row], desfech
             atual = con.execute("SELECT * FROM outbox WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (row["id"],)).fetchone()
             if atual is None:
                 continue
-            chave_org = atual["entrega"] or _destino_do_item(con, atual)
+            # S02-R9: qualquer leitura que falhe deixa o item como esta, para nova conferencia (nunca encerra pela metade)
             try:
+                chave_org = _destino_do_item(con, atual)
                 lev = _levantar(con, chave_org, atual["texto"], atual["tipo"], atual["origem"], atual["oferta_id"])
             except (envio.DiarioIlegivel, OSError):
-                lev = None
+                continue
             # S02-R8: com qualquer prova (mesmo uma linha so, na chave equivalente) a entrega e organizada antes de fechar,
             # e o bloqueio da organizacao vale: o item fica como esta
-            if lev is not None and (len(lev["itens"]) > 1 or lev["provas"]):
+            if len(lev["itens"]) > 1 or lev["provas"]:
                 try:
                     bloqueio = _organizar(con, chave_org, atual["texto"], atual["tipo"], atual["origem"], atual["oferta_id"])[1]
                 except (envio.DiarioIlegivel, OSError):
@@ -144,12 +172,12 @@ def _fechar_com_diario(con: sqlite3.Connection, rows: list[sqlite3.Row], desfech
                 atual = con.execute("SELECT * FROM outbox WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (row["id"],)).fetchone()
                 if atual is None:
                     continue
-            chave = _chave_do_item(con, atual)
             ent_h = envio.hash_texto(atual["texto"])
             try:
+                chave = _chave_do_item(con, atual)
                 reg = envio.situacao(chave)
-            except envio.DiarioIlegivel:
-                reg = {"estado": "incerto"}      # ilegivel: na duvida nao encerra como se nada tivesse saido
+            except (envio.DiarioIlegivel, OSError):
+                continue
             if envio.confirmada_offline(reg, chave, ent_h, conta_h):
                 if _promover(con, atual["id"], None):
                     with _transacao(con):
@@ -243,10 +271,13 @@ def _chave_do_item(con: sqlite3.Connection, row: sqlite3.Row) -> str:
         return row["entrega"]
     proprias = f"outbox:{row['id']}"
     chaves = [proprias] + _chaves_de_origem(con, row)
-    for tem in (envio.pendente, envio.tem_registro):
-        for ch in chaves:
-            if tem(ch):
-                return ch
+    regs = {ch: envio.situacao(ch) for ch in chaves}      # LEVANTA DiarioIlegivel: leitura parcial nao escolhe chave
+    for ch in chaves:
+        if (regs[ch] or {}).get("estado") in envio.PENDENTE:
+            return ch
+    for ch in chaves:
+        if regs[ch]:
+            return ch
     return chaves[1] if len(chaves) > 1 else proprias
 
 
@@ -405,6 +436,17 @@ def _passar_prova(chave: str, prova: str, lev: dict[str, Any]) -> bool:
 
 def _organizar(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
                oferta_id: int | None) -> tuple[int | None, tuple[bool, str] | None]:
+    """Organiza pela conexao de quem chama e confirma pela visao atual do banco (S02-R9): so libera quando as duas liberam."""
+    with envio.exclusao_estado():
+        feito = _organizar_em(con, chave, texto, tipo, origem, oferta_id)
+        if feito[1]:
+            return feito
+        with _visao_atual(con) as atual:
+            return feito if atual is con else _organizar_em(atual, chave, texto, tipo, origem, oferta_id)
+
+
+def _organizar_em(con: sqlite3.Connection, chave: str, texto: str, tipo: str, origem: str | None,
+                  oferta_id: int | None) -> tuple[int | None, tuple[bool, str] | None]:
     """Uma entrega, um dono (decisao do Josemar, S02-R4; S02-R5..R7). Serializada por `exclusao_estado` com consulta unica e
     transacao SQLite atomica (commit unico + rollback em falha)."""
     with envio.exclusao_estado():
@@ -482,10 +524,15 @@ def _retirados(con: sqlite3.Connection, ids: list[int]) -> bool:
 
 
 _SAIU_DA_FILA = "item saiu da fila antes do disparo; nada enviado"
+_DESLIGADOS = "alertas desligados antes do disparo; nada enviado"
+
+
+def _desligado(tipo: str, alertas_ligados: Callable[[], bool] | None) -> bool:
+    return tipo == "alerta" and alertas_ligados is not None and not alertas_ligados()
 
 
 def entregar(con: sqlite3.Connection | None, enviar_fn: Callable[[str], tuple[bool, str]], *, texto: str, origem: str, tipo: str,
-             entrega: str, oferta_id: int | None = None) -> tuple[bool, str]:
+             entrega: str, oferta_id: int | None = None, alertas_ligados: Callable[[], bool] | None = None) -> tuple[bool, str]:
     """Rota da ORIGEM: organiza a entrega, chama o canal e reconfere tudo dentro dele, no ponto do disparo (S02-R8). Sem banco
     ou sem poder conferir a fila e as equivalentes, nada e disparado."""
     args = {"texto": texto, "origem": origem, "tipo": tipo, "entrega": entrega, "oferta_id": oferta_id}
@@ -497,21 +544,32 @@ def entregar(con: sqlite3.Connection | None, enviar_fn: Callable[[str], tuple[bo
     if bloqueio:
         return bloqueio
 
+    def retirado(v: sqlite3.Connection) -> tuple[bool, str] | None:
+        if _desligado(tipo, alertas_ligados):
+            return envio.resultado(envio.RETIRADO, _DESLIGADOS)
+        return envio.resultado(envio.RETIRADO, _SAIU_DA_FILA) if _retirados(v, antes) else None
+
     def reconferir() -> tuple[bool, str] | None:
-        b = adotar_legado(con, **args)
-        if b:
-            return b
-        return envio.resultado(envio.ANTES_ENTER, _SAIU_DA_FILA) if _retirados(con, antes) else None
+        with _visao_atual(con) as v:
+            return adotar_legado(v, **args) or retirado(v)
 
     with envio.conferencia(reconferir):
-        return envio.chamar(enviar_fn, texto, entrega)
+        ok, info = envio.chamar(enviar_fn, texto, entrega)
+    if not ok and tipo == "alerta" and envio.codigo(info) not in (envio.INCERTO, envio.DUPLICADO):
+        # o canal pode ter desistido (posse, sessao, prazo) sem chegar a conferir: o item retirado na espera nao e recriado
+        try:
+            with _visao_atual(con) as v:
+                return retirado(v) or (ok, info)
+        except (sqlite3.Error, OSError):
+            pass
+    return ok, info
 
 
 def _destino_do_item(con: sqlite3.Connection, row: sqlite3.Row) -> str:
     if row["entrega"]:
         return row["entrega"]
     chaves = _chaves_de_origem(con, row)
-    return next((c for c in chaves if envio.tem_registro(c)), chaves[0] if chaves else f"outbox:{row['id']}")
+    return next((c for c in chaves if envio.situacao(c)), chaves[0] if chaves else f"outbox:{row['id']}")
 
 
 def _resolver_chave(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, tuple[bool, str] | None]:
@@ -554,6 +612,8 @@ def _gravar_resultado(con: sqlite3.Connection, row: sqlite3.Row, ok: bool, info:
         elif envio.codigo(info) == envio.DUPLICADO:
             con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
                         (envio.DESFECHO_DUPLICATA, info[:300], oid))
+        elif envio.codigo(info) == envio.RETIRADO:
+            pass                # nada saiu e nao foi tentativa: o item fica como o descarte (ou a fila) o deixou
         elif envio.sem_saldo(info):
             con.execute("UPDATE outbox SET ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL", (info[:300], oid))
         else:
@@ -574,6 +634,31 @@ def _recuperar_do_diario(con: sqlite3.Connection, row: sqlite3.Row, chave: str) 
     return False
 
 
+def _descartar_revalidacao(con: sqlite3.Connection, row: sqlite3.Row, chave: str, motivo: str) -> str:
+    """Resposta negativa da revalidacao. A `tentativa` e gravada no diario sob a mesma trava: com disparo registrado (em curso
+    noutra execucao) o descarte nao se conclui; sem ele, conclui e a outra execucao o ve ao reconferir. Nada externo aqui."""
+    try:
+        with envio.exclusao_estado():
+            if _levantar(con, chave, row["texto"], row["tipo"], row["origem"], row["oferta_id"])["provas"]:
+                return f"[{envio.ANTES_ENTER}] ha tentativa registrada para este item; descarte nao aplicado, nada enviado"
+            with _transacao(con):
+                cur = con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
+                                  ("descartado_revalidacao", motivo[:300], row["id"]))
+            return f"descartado: {motivo}" if cur.rowcount else f"[{envio.RETIRADO}] {_SAIU_DA_FILA}"
+    except (envio.DiarioIlegivel, OSError):
+        return f"[{envio.ANTES_ENTER}] diario de envio ilegivel; item conservado na fila, nada enviado"
+
+
+def _a_drenar(con: sqlite3.Connection, limite: int, agora_dt: dt.datetime, so_relatorios: bool) -> list[sqlite3.Row]:
+    """Itens que podem sair agora. O vencido ou esgotado que `encerrar_vencidas` nao pode conferir continua aberto, mas nao sai
+    nem ocupa a vez dos elegiveis."""
+    encerrar_vencidas(con, agora_dt)
+    return con.execute(
+        "SELECT * FROM outbox WHERE enviado_em IS NULL AND desfecho IS NULL AND tentativas < ? AND (tipo = 'alerta' OR expira_em IS NULL "
+        "OR expira_em >= ?)" + (" AND tipo != 'alerta'" if so_relatorios else "") + " ORDER BY id LIMIT ?",
+        (MAX_TENTATIVAS, _fmt(agora_dt), limite)).fetchall()
+
+
 def drenar(
     con: sqlite3.Connection,
     enviar_fn: Callable[[str], tuple[bool, str]],
@@ -581,17 +666,19 @@ def drenar(
     *,
     revalidar: Callable[[int], tuple[bool, str]] | None = None,
     agora_dt: dt.datetime | None = None,
+    alertas_ligados: Callable[[], bool] | None = None,
 ) -> list[tuple[int, bool, str]]:
     """Tenta entregar a fila, do mais antigo ao mais novo. `revalidar(oferta_id) -> (ativa, motivo)` e exigido
     para alerta vencido; sem ele (ou com resposta negativa/erro) o alerta vencido e descartado. S02-R4 (A4): antes da
     revalidacao o diario e consultado; entrega ja disparada (confirmada, sem desfecho ou contestada) so e LIDA, nunca
-    descartada nem revalidada, e diario ilegivel conserva o item."""
+    descartada nem revalidada, e diario ilegivel conserva o item. S02-R9: com `alertas_ligados` dizendo nao, so relatorio sai; a
+    chave geral e relida no ponto do disparo."""
     agora_dt = agora_dt or dt.datetime.now()
     resultados: list[tuple[int, bool, str]] = []
-    for row in pendentes(con, limite, agora_dt=agora_dt):
+    for row in _a_drenar(con, limite, agora_dt, _desligado("alerta", alertas_ligados)):
         base = texto = row["texto"]
         hora = str(row["criado_em"])[11:16]
-        saiu = (int(row["id"]), False, f"[{envio.ANTES_ENTER}] {_SAIU_DA_FILA}")
+        saiu = (int(row["id"]), False, f"[{envio.RETIRADO}] {_SAIU_DA_FILA}")
         if not _aberto(con, row["id"]):          # S02-R8: a linha em memoria envelheceu (ex.: descarte ja concluido)
             resultados.append(saiu)
             continue
@@ -624,24 +711,21 @@ def drenar(
                     except Exception as exc:  # noqa: BLE001 - na duvida, nao entrega promocao velha
                         ativa, motivo = False, f"revalidacao falhou: {str(exc)[:80]}"
                 if not ativa:
-                    with _transacao(con):
-                        con.execute("UPDATE outbox SET desfecho=?, ultimo_erro=? WHERE id=? AND enviado_em IS NULL AND desfecho IS NULL",
-                                    ("descartado_revalidacao", motivo[:300], row["id"]))
-                    resultados.append((int(row["id"]), False, f"descartado: {motivo}"))
+                    resultados.append((int(row["id"]), False, _descartar_revalidacao(con, row, chave, motivo)))
                     continue
                 texto = (f"🔄 *Alerta atrasado, revalidado na fonte as {agora_dt:%H:%M}* "
                          f"(detectado as {hora}). Confira antes de pagar.\n\n{texto}")
         elif not so_leitura:
             texto = f"📬 *Reenvio* (a mensagem das {hora} nao tinha saido na hora)\n\n{texto}"
         _t = time.perf_counter()
-        retirado: list[int] = []
 
-        def reconferir(oid=int(row["id"]), chave_lida=chave) -> tuple[bool, str] | None:
-            atual = con.execute("SELECT * FROM outbox WHERE id=?", (oid,)).fetchone()
-            if atual is None or not _aberto(con, oid):
-                retirado.append(oid)
-                return envio.resultado(envio.ANTES_ENTER, _SAIU_DA_FILA)
-            destino, b = _resolver_chave(con, atual)
+        def reconferir(oid=int(row["id"]), tipo=row["tipo"], chave_lida=chave) -> tuple[bool, str] | None:
+            if _desligado(tipo, alertas_ligados):
+                return envio.resultado(envio.RETIRADO, _DESLIGADOS)
+            with _visao_atual(con) as v:
+                if not _aberto(v, oid):
+                    return envio.resultado(envio.RETIRADO, _SAIU_DA_FILA)
+                destino, b = _resolver_chave(v, v.execute("SELECT * FROM outbox WHERE id=?", (oid,)).fetchone())
             if b:
                 return b
             return None if destino == chave_lida else envio.resultado(envio.ANTES_ENTER, "identidade do item mudou; nada enviado")
@@ -665,7 +749,7 @@ def drenar(
         else:
             _gravar_resultado(con, row, ok, info)
         resultados.append((int(row["id"]), ok, info))
-        if not ok and not retirado and envio.codigo(info) != envio.DUPLICADO:
+        if not ok and envio.codigo(info) not in (envio.DUPLICADO, envio.RETIRADO):
             break  # canal instavel: nao insiste com as demais agora
     return resultados
 
