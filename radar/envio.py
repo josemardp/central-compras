@@ -500,26 +500,51 @@ def _reparar_cauda(arq) -> None:
     _gravar_atomico(arq, dados + b"\n" if completo else dados[:i + 1])
 
 
-def _registros_por_chave() -> dict[str, list[dict[str, Any]]]:
-    """Tudo o que as tres testemunhas guardam, por chave. LEVANTA DiarioIlegivel."""
-    por: dict[str, list[dict[str, Any]]] = {}
-    for k, v in _ler_pendentes().items():
+def _tentativa_atual(regs: list[dict[str, Any]], ent_h: str | None = None, msg: str | None = None) -> list[dict[str, Any]]:
+    """Registros da tentativa atual de uma chave, do mais novo para o mais antigo (S02-R10).
+    Outro conteudo, outra mensagem, `abortado` ou o comeco (`tentativa`) encerram a busca."""
+    saida: list[dict[str, Any]] = []
+    for r in reversed(regs):
+        if r.get("estado") == "abortado":
+            break
+        if (ent_h and r.get("ent_h") and r["ent_h"] != ent_h) or (msg and r.get("msg") and r["msg"] != msg):
+            break
+        saida.append(r)
+        if r.get("estado") == "tentativa":
+            break
+    return saida
+
+
+def _registros_por_chave(pend: dict[str, Any] | None = None, diario: list[dict[str, Any]] | None = None,
+                         sombra: list[dict[str, Any]] | None = None) -> dict[str, list[list[dict[str, Any]]]]:
+    """Tudo o que as tres testemunhas guardam, por chave, mantendo a ordem cronologica de cada testemunha. LEVANTA DiarioIlegivel."""
+    pend_d = _ler_pendentes() if pend is None else pend
+    diario_l = _ler_registros() if diario is None else diario
+    sombra_l = _sombra_ler() if sombra is None else sombra
+    por: dict[str, list[list[dict[str, Any]]]] = {}
+    for k, v in pend_d.items():
         if isinstance(v, dict):
-            por.setdefault(k, []).append({**v, "chave": k})
-    for r in reversed(_todos_registros()):
-        por.setdefault(r["chave"], []).append(r)
+            por.setdefault(k, [[], [], []])[0].append({**v, "chave": k})
+    for r in diario_l:
+        por.setdefault(r["chave"], [[], [], []])[1].append(r)
+    for r in sombra_l:
+        por.setdefault(r["chave"], [[], [], []])[2].append(r)
     return por
 
 
-def _com_origem(reg: dict[str, Any], por: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+def _com_origem(reg: dict[str, Any], por: dict[str, list[list[dict[str, Any]]]]) -> dict[str, Any]:
     """Copia sem identidade propria (sem `msg`, `origem_prova` nem `item_fila`) ganha `origem_prova` enquanto a cadeia
-    `herdado_de` ainda e legivel, com a mesma regra de `outbox._identidade`. Elo ausente ou ciclo: nada se inventa."""
+    `herdado_de` ainda e legivel, respeitando o limite da tentativa (`tentativa` ou `abortado`) em cada elo. Elo ausente ou
+    ciclo: nada se inventa."""
     if not reg.get("herdado_de") or reg.get("msg") or reg.get("origem_prova") or reg.get("item_fila") is not None:
         return reg
     vistos, ant = {reg.get("chave")}, reg["herdado_de"]
     while ant not in vistos:
         vistos.add(ant)
-        regs = [r for r in por.get(ant, ()) if not reg.get("ent_h") or not r.get("ent_h") or r["ent_h"] == reg["ent_h"]]
+        fontes = por.get(ant)
+        if not fontes:
+            return reg
+        regs = [r for seq in fontes for r in _tentativa_atual(seq, reg.get("ent_h"), reg.get("msg"))]
         if not regs:
             return reg
         for r in regs:
@@ -609,8 +634,8 @@ def _compactar() -> None:
     try:
         regs = _ler_registros()
         pend = _ler_pendentes()
-        por = _registros_por_chave()
         sombra = _sombra_ler()
+        por = _registros_por_chave(pend, regs, sombra)
         _consolidar_testemunhas(pend, por, regs, sombra)
     except (DiarioIlegivel, sqlite3.Error, ValueError, OSError):
         return                      # sem consolidar a origem, nenhuma raiz e removida
@@ -656,17 +681,17 @@ def _origem_anterior(chave_envio: str, pend_ant: dict[str, Any], ent_h: str | No
     if out:
         return out
     try:
-        regs = _todos_registros(chave_envio)
+        diario_regs = [r for r in _ler_registros() if r.get("chave") == chave_envio]
+        sombra_regs = _sombra_ler(chave_envio)
     except DiarioIlegivel:
         return out
-    for r in reversed(regs):
-        if ent_h and r.get("ent_h") and r.get("ent_h") != ent_h:
-            break
-        for k in ORIGEM_CAMPOS:
-            if r.get(k) is not None and k not in out:
-                out[k] = r[k]
-        if out or r.get("estado") == "tentativa":
-            break
+    for seq in (diario_regs, sombra_regs):
+        for r in _tentativa_atual(seq, ent_h):
+            for k in ORIGEM_CAMPOS:
+                if r.get(k) is not None and k not in out:
+                    out[k] = r[k]
+            if out:
+                return out
     return out
 
 
@@ -746,9 +771,20 @@ def situacao(chave_envio: str) -> dict[str, Any] | None:
     if base.get("estado") not in PENDENTE:
         base["estado"] = "incerto"
     fontes = [pend or {}, *reversed(_desde_desfecho(regs_a)), *reversed(_desde_desfecho(regs_b))]
-    for k in (*REF_CAMPOS, *ORIGEM_CAMPOS):
+    fontes_origem = [
+        pend or {},
+        *_tentativa_atual(regs_a, base.get("ent_h"), base.get("msg")),
+        *_tentativa_atual(regs_b, base.get("ent_h"), base.get("msg")),
+    ]
+    for k in REF_CAMPOS:
         if base.get(k) is None:
             for f in fontes:
+                if f.get(k) is not None:
+                    base[k] = f[k]
+                    break
+    for k in ORIGEM_CAMPOS:
+        if base.get(k) is None:
+            for f in fontes_origem:
                 if f.get(k) is not None:
                     base[k] = f[k]
                     break

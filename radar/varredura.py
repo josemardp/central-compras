@@ -286,17 +286,24 @@ def processar_oferta(
         from . import envio
 
         entrega = f"alerta:{oferta_id}:{envio.hash_texto(msg)}"
-        ok, info = outbox.entregar(con, enviar_fn, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id,
-                                   alertas_ligados=alertas_ligados)
+        try:
+            ref = outbox.referencia_entrega(con, texto=msg, origem="radar-alerta", tipo="alerta",
+                                            entrega=entrega, oferta_id=oferta_id)
+        except sqlite3.Error as exc:
+            ref = None
+            ok, info = envio.resultado(envio.ANTES_ENTER, f"{outbox._BANCO_INDISPONIVEL} ({type(exc).__name__})")
+        else:
+            ok, info = outbox.entregar(con, enviar_fn, texto=msg, origem="radar-alerta", tipo="alerta", entrega=entrega, oferta_id=oferta_id,
+                                       alertas_ligados=alertas_ligados, referencia=ref)
         # S02-R5 (B6): `[duplicado]` (conteudo ja no chat por outra entrega) nao e falha do canal e nao volta a fila
         duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
         modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
-        if not ok and not duplicado and envio.codigo(info) != envio.RETIRADO:
+        if not ok and not duplicado and envio.codigo(info) != envio.RETIRADO and (ref is not None or envio.e_incerto(info)):
             # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
             try:
                 outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
                                   ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)),
-                                  alertas_ligados=alertas_ligados)
+                                  alertas_ligados=alertas_ligados, referencia=ref)
             except (sqlite3.Error, OSError) as exc:
                 print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
     alertas.registrar(

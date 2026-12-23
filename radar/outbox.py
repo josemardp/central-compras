@@ -41,6 +41,10 @@ de leitura aberta por quem chama nao esconde o que outra execucao gravou. (2) o 
 volta: o descarte por revalidacao le o diario sob a mesma trava e nao se conclui com disparo registrado. (3) alerta desligado nao
 sai nem e recriado, mesmo com o descarte falhando (`alertas_ligados`, relido no disparo; `[item_retirado]`); relatorio segue.
 (4) leitura parcial do diario nunca encerra um item: ele espera nova conferencia, sem sair vencido.
+S02-R10 (parecer da S02-R9): (1) a referencia inicial da entrega e tomada por conexao nova (`referencia_entrega`) e a
+reconferencia detecta retirada ocorrida depois do inicio em qualquer chave equivalente, mesmo que o item nao existisse antes;
+descarte anterior ao inicio nao bloqueia oferta nova e legitima. (2) `enfileirar` rele sob `exclusao_estado` (pela visao atual)
+se a entrega foi retirada desde o inicio da chamada; se foi, nao cria linha (falha comum sem descarte e `[incerto]` seguem).
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ TTL_ALERTA_MIN = 30.0
 _CORRIGIVEIS = (envio.DESFECHO_INCERTO, "expirado_ttl", "tentativas_esgotadas", "descartado_revalidacao",
                 "descartado_alertas_desligados")
 _TEM_DISPARO = envio.PENDENTE | envio.CONFIRMADOS | {envio.CONTESTADO}
+_NAO_RETIRADOS = (None, "enviado", envio.DESFECHO_DUPLICATA, envio.DESFECHO_INCERTO)
 
 
 def _fmt(d: dt.datetime) -> str:
@@ -108,8 +113,10 @@ def enfileirar(
     con: sqlite3.Connection, texto: str, origem: str, erro: str, *, tipo: str = "relatorio",
     ttl_min: float | None = None, oferta_id: int | None = None, agora_dt: dt.datetime | None = None, entrega: str | None = None,
     alertas_ligados: Callable[[], bool] | None = None,
+    referencia: dict[int, tuple[str | None, str | None]] | None = None,
 ) -> int:
-    """Devolve o id do item, ou 0 quando o alerta nao entra na fila porque os alertas foram desligados."""
+    """Devolve o id do item, ou 0 quando o alerta nao entra na fila porque os alertas foram desligados ou a entrega foi
+    retirada desde `referencia` (inicio desta chamada)."""
     agora_dt = agora_dt or dt.datetime.now()
     if ttl_min is None:
         ttl_min = TTL_ALERTA_MIN if tipo == "alerta" else TTL_RELATORIO_H * 60
@@ -119,6 +126,10 @@ def enfileirar(
         # e entra como registro bloqueado.
         if tipo == "alerta" and desfecho is None and alertas_ligados is not None and not alertas_ligados():
             return 0
+        if desfecho is None and referencia is not None:
+            with _visao_atual(con) as v:
+                if _retirados(v, referencia, texto, tipo, origem, oferta_id, entrega):
+                    return 0
         if entrega:   # a mesma entrega nao vira um segundo item (o relatorio repetido nao duplica a fila)
             # S02-R5 (B6): a copia ja descartada tambem conta, mas so para um novo `[duplicado]` (S02-R6, C3): falha comum ou
             # `[incerto]` da mesma entrega nunca e engolida pela linha descartada
@@ -504,9 +515,31 @@ def adotar_legado(con: sqlite3.Connection | None, *, texto: str, origem: str, ti
         return envio.resultado(envio.ANTES_ENTER, _SEM_DIARIO)
 
 
-def _abertos(con: sqlite3.Connection, texto: str, tipo: str, origem: str | None, oferta_id: int | None) -> list[int]:
-    return [int(r[0]) for r in con.execute(f"SELECT id FROM outbox WHERE enviado_em IS NULL AND desfecho IS NULL AND {_mesmo_conteudo(tipo)}",
-                                           _params(tipo, texto, origem, oferta_id))]
+def _estado_entrega(con: sqlite3.Connection, texto: str, tipo: str, origem: str | None, oferta_id: int | None,
+                    entrega: str | None = None) -> dict[int, tuple[str | None, str | None]]:
+    """Mapa id -> (desfecho, enviado_em) de todas as linhas da mesma entrega (conteudo e chaves equivalentes)."""
+    chaves = list(dict.fromkeys(([entrega] if entrega else []) + _equivalentes(con, tipo, texto, origem, oferta_id)))
+    if chaves:
+        marcas = ",".join("?" * len(chaves))
+        rows = con.execute(
+            f"SELECT id, desfecho, enviado_em FROM outbox WHERE ({_mesmo_conteudo(tipo)}) OR entrega IN ({marcas})",
+            (*_params(tipo, texto, origem, oferta_id), *chaves),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            f"SELECT id, desfecho, enviado_em FROM outbox WHERE {_mesmo_conteudo(tipo)}",
+            _params(tipo, texto, origem, oferta_id),
+        ).fetchall()
+    return {int(r["id"]): (r["desfecho"], r["enviado_em"]) for r in rows}
+
+
+def referencia_entrega(con: sqlite3.Connection | None, *, texto: str, origem: str, tipo: str,
+                       entrega: str | None = None, oferta_id: int | None = None) -> dict[int, tuple[str | None, str | None]]:
+    """Fotografia inicial da entrega obtida por conexao nova (S02-R10), imune a cursor ou transacao antiga de quem chama."""
+    if con is None:
+        return {}
+    with _visao_atual(con) as v:
+        return _estado_entrega(v, texto, tipo, origem, oferta_id, entrega)
 
 
 def _aberto(con: sqlite3.Connection, oid: int) -> bool:
@@ -514,11 +547,28 @@ def _aberto(con: sqlite3.Connection, oid: int) -> bool:
     return r is not None and r["desfecho"] is None and r["enviado_em"] is None
 
 
-def _retirados(con: sqlite3.Connection, ids: list[int]) -> bool:
-    """Algum item que estava aberto foi encerrado sem envio (kill switch, validade, revalidacao) desde a autorizacao?"""
-    for oid in ids:
+def _retirados(con: sqlite3.Connection, antes: dict[int, tuple[str | None, str | None]] | list[int],
+               texto: str | None = None, tipo: str | None = None, origem: str | None = None,
+               oferta_id: int | None = None, entrega: str | None = None) -> bool:
+    """Houve retirada da entrega (kill switch, validade, revalidacao) depois da fotografia inicial `antes`?
+    Com `dict`, detecta tanto item que estava aberto e foi retirado/removido quanto item novo (em qualquer chave equivalente)
+    criado e descartado depois do inicio desta chamada; descarte ja presente em `antes` nao bloqueia oferta nova."""
+    if isinstance(antes, dict):
+        agora_est = _estado_entrega(con, texto or "", tipo or "relatorio", origem, oferta_id, entrega)
+        for oid, (desf_a, env_a) in antes.items():
+            if desf_a is None and env_a is None:
+                est_n = agora_est.get(oid)
+                if est_n is None or (est_n[1] is None and est_n[0] not in _NAO_RETIRADOS):
+                    return True
+        for oid, (desf_n, env_n) in agora_est.items():
+            if env_n is None and desf_n not in _NAO_RETIRADOS:
+                desf_a, _env_a = antes.get(oid, (None, None))
+                if desf_a != desf_n:
+                    return True
+        return False
+    for oid in antes:
         r = con.execute("SELECT desfecho FROM outbox WHERE id=?", (oid,)).fetchone()
-        if r is None or r["desfecho"] not in (None, "enviado", envio.DESFECHO_DUPLICATA, envio.DESFECHO_INCERTO):
+        if r is None or r["desfecho"] not in _NAO_RETIRADOS:
             return True
     return False
 
@@ -532,14 +582,20 @@ def _desligado(tipo: str, alertas_ligados: Callable[[], bool] | None) -> bool:
 
 
 def entregar(con: sqlite3.Connection | None, enviar_fn: Callable[[str], tuple[bool, str]], *, texto: str, origem: str, tipo: str,
-             entrega: str, oferta_id: int | None = None, alertas_ligados: Callable[[], bool] | None = None) -> tuple[bool, str]:
-    """Rota da ORIGEM: organiza a entrega, chama o canal e reconfere tudo dentro dele, no ponto do disparo (S02-R8). Sem banco
+             entrega: str, oferta_id: int | None = None, alertas_ligados: Callable[[], bool] | None = None,
+             referencia: dict[int, tuple[str | None, str | None]] | None = None) -> tuple[bool, str]:
+    """Rota da ORIGEM: organiza a entrega, chama o canal e reconfere tudo dentro dele, no ponto do disparo (S02-R8..R10). Sem banco
     ou sem poder conferir a fila e as equivalentes, nada e disparado."""
+    if con is None:
+        return envio.resultado(envio.ANTES_ENTER, f"{_BANCO_INDISPONIVEL}: fila nao verificavel")
     args = {"texto": texto, "origem": origem, "tipo": tipo, "entrega": entrega, "oferta_id": oferta_id}
-    try:
-        antes = _abertos(con, texto, tipo, origem, oferta_id) if con is not None else []
-    except sqlite3.Error as exc:
-        return envio.resultado(envio.ANTES_ENTER, f"{_BANCO_INDISPONIVEL} ({type(exc).__name__})")
+    if referencia is None:
+        try:
+            antes = referencia_entrega(con, **args)
+        except sqlite3.Error as exc:
+            return envio.resultado(envio.ANTES_ENTER, f"{_BANCO_INDISPONIVEL} ({type(exc).__name__})")
+    else:
+        antes = referencia
     bloqueio = adotar_legado(con, **args)
     if bloqueio:
         return bloqueio
@@ -547,7 +603,7 @@ def entregar(con: sqlite3.Connection | None, enviar_fn: Callable[[str], tuple[bo
     def retirado(v: sqlite3.Connection) -> tuple[bool, str] | None:
         if _desligado(tipo, alertas_ligados):
             return envio.resultado(envio.RETIRADO, _DESLIGADOS)
-        return envio.resultado(envio.RETIRADO, _SAIU_DA_FILA) if _retirados(v, antes) else None
+        return envio.resultado(envio.RETIRADO, _SAIU_DA_FILA) if _retirados(v, antes, texto, tipo, origem, oferta_id, entrega) else None
 
     def reconferir() -> tuple[bool, str] | None:
         with _visao_atual(con) as v:

@@ -437,8 +437,15 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados=
     from . import envio
 
     entrega = f"candidato:{c['id']}"
-    ok, info = outbox.entregar(con, enviar_fn, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega,
-                               oferta_id=c["oferta_id"], alertas_ligados=alertas_ligados)
+    try:
+        ref = outbox.referencia_entrega(con, texto=c["mensagem"], origem="radar-alerta", tipo="alerta",
+                                        entrega=entrega, oferta_id=c["oferta_id"])
+    except sqlite3.Error as exc:
+        ref = None
+        ok, info = envio.resultado(envio.ANTES_ENTER, f"{outbox._BANCO_INDISPONIVEL} ({type(exc).__name__})")
+    else:
+        ok, info = outbox.entregar(con, enviar_fn, texto=c["mensagem"], origem="radar-alerta", tipo="alerta", entrega=entrega,
+                                   oferta_id=c["oferta_id"], alertas_ligados=alertas_ligados, referencia=ref)
     duracao = round(time.perf_counter() - _t, 2)
     # Estagios do alerta (MEDIDOS): criacao do candidato -> inicio do envio -> confirmacao devolvida pelo canal (para o WhatsApp, a mensagem
     # lida de volta na conversa) -> se falhou, entrada na fila. `espera_s` so vale quando o relogio nao e simulado (menos de 1 h).
@@ -456,10 +463,11 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados=
     else:
         reg(c, "falha_envio", f"{motivo} | {info}")
         try:
-            # S02-R9: alerta retirado (ou desligado) durante a espera nao e falha comum do canal: nao volta a fila
-            if envio.codigo(info) != envio.RETIRADO and outbox.enfileirar(
+            # S02-R9/R10: alerta retirado (ou desligado) durante a espera nao e falha comum do canal: nao volta a fila
+            if envio.codigo(info) != envio.RETIRADO and (ref is not None or envio.e_incerto(info)) and outbox.enfileirar(
                     con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
-                    ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)), alertas_ligados=alertas_ligados):
+                    ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)), alertas_ligados=alertas_ligados,
+                    referencia=ref):
                 latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
         except (sqlite3.Error, OSError) as exc:
             latencia.registrar("alerta_na_fila_erro", cid=c["id"], motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
