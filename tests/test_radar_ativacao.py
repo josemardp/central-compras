@@ -153,7 +153,8 @@ class TesteDeEntregaTest(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        p = mock.patch.dict(os.environ, {"CENTRAL_COMPRAS_DADOS_PRIVADOS": self._tmp.name})
+        p = mock.patch.dict(os.environ, {"CENTRAL_COMPRAS_DADOS_PRIVADOS": self._tmp.name,
+                                      "CENTRAL_COMPRAS_FORCAR_MAQUINA": "1"})  # independe da trava real de maquina
         p.start()
         self.addCleanup(self._tmp.cleanup)
         self.addCleanup(p.stop)

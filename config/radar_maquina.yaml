@@ -14,4 +14,5 @@
 #
 # Vazio ou ausente = sem trava (qualquer maquina roda).
 
-maquina_oficial: LAPTOP-3NSQG27T
+# 23/12/2026: RADAR DESLIGADO a pedido do Josemar. So roda quando ele pedir (ver STATUS.md). Para religar de vez, voltar a LAPTOP-3NSQG27T.
+maquina_oficial: DESLIGADO
