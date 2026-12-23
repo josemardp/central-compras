@@ -298,13 +298,18 @@ def processar_oferta(
         # S02-R5 (B6): `[duplicado]` (conteudo ja no chat por outra entrega) nao e falha do canal e nao volta a fila
         duplicado = not ok and envio.codigo(info) == envio.DUPLICADO
         modo, porque = ("real", info) if ok else ("duplicado", info) if duplicado else ("falha", info)
-        if not ok and not duplicado and envio.codigo(info) != envio.RETIRADO and (ref is not None or envio.e_incerto(info)):
-            # Nao se perde alerta por falha do canal, mas ele so sera entregue dentro do TTL ou se revalidado na fonte.
+        if not ok and not duplicado and envio.codigo(info) != envio.RETIRADO:
+            # Nao se perde alerta por falha do canal nem por falha passageira do banco no inicio, mas ele so sera entregue
+            # dentro do TTL ou se revalidado na fonte. Sem fotografia inicial (`ref is None`), `referencia={}` exige releitura
+            # sob trava: descarte no intervalo impede recriar linha, e banco ainda inacessivel falha de forma visivel.
             try:
-                outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
-                                  ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)),
-                                  alertas_ligados=alertas_ligados, referencia=ref)
+                if outbox.enfileirar(con, msg, "radar-alerta", info, tipo="alerta", oferta_id=oferta_id, agora_dt=agora, entrega=entrega,
+                                     ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)),
+                                     alertas_ligados=alertas_ligados, referencia={} if ref is None else ref):
+                    latencia.registrar("alerta_na_fila", oferta_id=oferta_id, enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
             except (sqlite3.Error, OSError) as exc:
+                latencia.registrar("alerta_na_fila_erro", oferta_id=oferta_id, motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
+                porque = f"{porque} | fila_erro: {type(exc).__name__}"
                 print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
     alertas.registrar(
         con, oferta_id=oferta_id, produto=produto, loja=of.loja, vendedor=of.vendedor, cupom=cod_cupom,

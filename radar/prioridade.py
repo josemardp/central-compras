@@ -454,6 +454,7 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados=
     latencia.registrar("envio_alerta", cid=c["id"], ok=bool(ok), duplicado=duplicado or None, duracao_s=duracao, chars=len(c["mensagem"]),
                        espera_s=round(espera, 1) if espera is not None and 0 <= espera < 3600 else None,
                        criado_em=c["criado_em"], inicio_envio=inicio.strftime("%H:%M:%S"), confirmado_em=dt.datetime.now().strftime("%H:%M:%S") if ok else None)
+    detalhe_falha = info
     if ok:
         reg(c, "enviado", motivo)
         modo = "real"
@@ -461,19 +462,24 @@ def _entregar(con, c, orc, real, enviar_fn, regras, agora, reg, alertas_ligados=
         reg(c, "duplicado", f"{motivo} | {info}")
         modo = "duplicado"
     else:
-        reg(c, "falha_envio", f"{motivo} | {info}")
         try:
-            # S02-R9/R10: alerta retirado (ou desligado) durante a espera nao e falha comum do canal: nao volta a fila
-            if envio.codigo(info) != envio.RETIRADO and (ref is not None or envio.e_incerto(info)) and outbox.enfileirar(
+            # S02-R9/R10/R11: alerta retirado (ou desligado) durante a espera nao e falha comum do canal: nao volta a fila.
+            # Sem fotografia inicial (`ref is None`), `referencia={}` exige releitura sob trava: falha passageira enfileira,
+            # descarte no intervalo impede recriar linha, e banco ainda inacessivel falha de forma visivel sem fingir fila.
+            if envio.codigo(info) != envio.RETIRADO and outbox.enfileirar(
                     con, c["mensagem"], "radar-alerta", info, tipo="alerta", oferta_id=c["oferta_id"], agora_dt=agora, entrega=entrega,
                     ttl_min=float(regras.get("alertas", {}).get("ttl_alerta_min", outbox.TTL_ALERTA_MIN)), alertas_ligados=alertas_ligados,
-                    referencia=ref):
+                    referencia={} if ref is None else ref):
                 latencia.registrar("alerta_na_fila", cid=c["id"], enfileirado_em=dt.datetime.now().strftime("%H:%M:%S"), motivo=str(info)[:120])
         except (sqlite3.Error, OSError) as exc:
             latencia.registrar("alerta_na_fila_erro", cid=c["id"], motivo=f"{type(exc).__name__}: {str(exc)[:100]}")
+            print(f"[fila] falha ao enfileirar alerta ({type(exc).__name__}); coleta continua")
+            detalhe_falha = f"{info} | fila_erro: {type(exc).__name__}"
+        reg(c, "falha_envio", f"{motivo} | {detalhe_falha}")
         modo = "falha"
     alertas.registrar(con, oferta_id=c["oferta_id"], produto=c["produto"], loja=loja_c, vendedor=vend_c, cupom=c["cupom"], preco=c["preco_final"],
-                      url=c["url"], classe=c["classe"], status=c["status_cupom"] or "", modo=modo, detalhe=f"{motivo} | {info if not ok else 'enviado'}", agora=agora)
+                      url=c["url"], classe=c["classe"], status=c["status_cupom"] or "", modo=modo,
+                      detalhe=f"{motivo} | {detalhe_falha if not ok else 'enviado'}", agora=agora)
     return modo
 
 
