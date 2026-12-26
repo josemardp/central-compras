@@ -318,3 +318,22 @@ climatizador:
     garantia_tipo_aceita:
       - nacional
 
+# Aberta em 26/12/2026 para air fryer de gaveta 5 L a 6 L (127V, teto R$ 550).
+# Categoria de alto volume em marketplaces brasileiros: gate exige nota solida,
+# historico real de avaliacoes e garantia nacional.
+air_fryer:
+  atributos_obrigatorios:
+    - capacidade_l
+    - formato_cesto
+    - potencia_w
+    - tensao
+    - plugue_amperes
+    - controle
+    - revestimento
+    - garantia_meses
+  gate:
+    nota_minima_ajustada: 4.3
+    minimo_avaliacoes: 100
+    garantia_tipo_aceita:
+      - nacional
+
